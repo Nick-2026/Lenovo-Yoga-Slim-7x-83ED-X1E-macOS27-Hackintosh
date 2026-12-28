@@ -1,0 +1,30 @@
+# macOS / 编辑器杂项
+.DS_Store
+._*
+*.swp
+*.swo
+*~
+
+# 严禁提交个人三码、设备身份与明文 Wi-Fi 凭证
+config/machine.env
+join.txt
+*join.txt*
+
+# 严禁提交 Apple / Qualcomm 闭源二进制与含三码的实机设备树
+*.macho
+*.adt
+*.gpuaddon
+*.trustcache
+*.ipsw
+*.dmg
+*.bin
+*.tlv
+
+# 严禁提交 ESP 应急备份与临时产物
+*.working_bak
+*.bak
+*.bak_*
+OC_Backups/
+build/
+__pycache__/
+*.pyc

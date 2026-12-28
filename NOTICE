@@ -1,0 +1,31 @@
+Third-Party Notices & Attribution
+
+This repository contains EFI configuration, deployment/health-check scripts, and documentation for Lenovo Yoga Slim 7x Gen 9 (83ED / Qualcomm Snapdragon X Elite X1E-78-100) running macOS 27.3 (Build 26C60).
+
+Original scripts and documentation in this repository are licensed under the MIT License (see LICENSE). Third-party components referenced or bundled in EFI/UniXNU/ and post_install/ retain their respective upstream licenses:
+
+1. UniXNU & DarwinBoot (EFI/UniXNU/UniXNU.efi, EFI/UniXNU/Drivers/DarwinBoot.efi)
+   - Upstream: https://github.com/UniXNU/UniXNU (pinned 60f7305)
+               https://github.com/UniXNU/DarwinBoot (pinned 5243c68)
+   - License: BSD-2-Clause-Patent / MIT / APSL-2.0 (see upstream repository headers)
+
+2. Snapdragon-Hackintosh (unixnu.toml baseline, gen-identity.py, machine.env.example, LaunchDaemon helpers)
+   - Upstream: https://github.com/sqlsec/Snapdragon-Hackintosh
+               https://github.com/iicto/Snapdragon-Hackintosh (branch unified-20261226)
+   - License: MIT (original work) with third-party notices preserved
+
+3. Wave 5B Upstream Ports & References (GPU App Pacing, Shutdown Unmount Helper PR #29, BT SCO HCI Routing PR #32)
+   - Upstream: https://github.com/mccding/Snapdragon8Elite-Hackintosh
+               - Commit 90f48db (compositor-priority GPU pacing)
+               - PR #29 (26C60 reboot/shutdown clean unmount & watchdog, post_install/x1e-shutdown-unmount/)
+               - PR #32 (Bluetooth CVSD/SCO HCI routing & pacing)
+
+4. Companion macOS Applications & Extensions (referenced in README.md and post_install/README_POSTINSTALL.md)
+   - X1EControlBar: https://github.com/iicto/Lenovo-Yoga-Slim-7x-X1EControlBar
+   - X1EAudio-MicNS (CoreAudio HAL + RNNoise): https://github.com/iicto/X1EAudio-MicNS
+   - NativeMetal V2 & Mesa ir3: https://github.com/UniXNU/NativeMetal, https://gitlab.freedesktop.org/mesa/mesa
+   - SnapI2CHID: https://github.com/Snapintosh/SnapI2CHID
+   - Apple XNU (12377.121.6): https://github.com/apple-oss-distributions/xnu (APSL-2.0)
+
+IMPORTANT DISCLAIMER:
+- No Apple, Qualcomm, or Lenovo proprietary binaries, firmware blobs, Kernel Collections (kc-x1e.macho), TrustCaches, or personal SMBIOS identities (kc-x1e.macho.adt / machine.env / join.txt) are included or distributed in this repository.
