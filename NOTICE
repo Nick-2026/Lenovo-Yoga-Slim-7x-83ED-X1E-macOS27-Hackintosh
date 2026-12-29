@@ -25,6 +25,7 @@ Original scripts and documentation in this repository are licensed under the MIT
    - X1EAudio-MicNS (CoreAudio HAL + RNNoise): https://github.com/iicto/X1EAudio-MicNS
    - NativeMetal V2 & Mesa ir3: https://github.com/UniXNU/NativeMetal, https://gitlab.freedesktop.org/mesa/mesa
    - SnapI2CHID: https://github.com/Snapintosh/SnapI2CHID
+   - Community References & APFS/ARM64 Bring-up: https://github.com/yzddmr6 (apfsprogs / onepluspad-2pro-macos)
    - Apple XNU (12377.121.6): https://github.com/apple-oss-distributions/xnu (APSL-2.0)
 
 IMPORTANT DISCLAIMER:
