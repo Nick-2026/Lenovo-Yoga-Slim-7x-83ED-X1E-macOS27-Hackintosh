@@ -137,6 +137,24 @@
 | **长计算与故障自愈 `fault.*`** | **4 / 4 PASS**（含 `commands.a-dispatch-of-two-seconds`、`endless-kernel`、`bystanders-live-on`、`wild-pointer`、`metal4-feedback`） | Turnip 模式下禁用 RBBM 1.3s 挂起误杀中断，交由 `GpuScheduler::tick()` 抢占探针精准判定真挂起 |
 | **全测后 GPU 遥测健康度** | **`X1EGpuIrqTotal=33965`、`Resets=0`、`Slumber 44/44`、`Poisoned=No`** | 与 Mode 1 (`NativeAdrenoMetalV2.bundle`) 零冲突双模共存，支持 `tools/install-macos-turnip.sh` 一键安装/卸载 |
 
+#### Mode 1 (`NativeMetal V2`) vs Mode 2 (`TurnipMetal v2`) 同机跑分对比（OPP11 3 轮中位数）
+
+| 评测项 | Mode 1 (`NativeMetal V2`) | Mode 2 (`TurnipMetal` 初始适配) | Mode 2 (`TurnipMetal` + 128-wide + `0057-v7`) | 对比结论（v7 vs 初始 / vs Mode 1） |
+| :--- | ---: | ---: | ---: | :--- |
+| **`BENCH_ALU_FP32`** | `1.893 TFLOPS` | `0.559 TFLOPS` | **`3.669 TFLOPS`**（DCVS `3.673`） | **6.56× / 1.94×**（反超 Mode 1 近 2 倍） |
+| **`BENCH_ALU_FP16`** | `3.740 TFLOPS` | `0.580 TFLOPS` | **`4.268 TFLOPS`**（`f16_u4_constbuf` **`7.478`**） | **7.36× / +14.1%**（双速率满血） |
+| **`BENCH_BW_SCALAR` / `VEC4`** | `81.25 / 84.03 GB/s`（峰 `95.83`） | `70.59 / 68.51 GB/s` | **`96.44 / 93.86 GB/s`**（峰 `99.40 / 97.37`） | **+37.0% / +11.7%** |
+| **`BENCH_SGEMM_1024`** | `97.21 GFLOPS` | `80.81 GFLOPS` | **`82.29 GFLOPS`**（`C[0]=107.52` 精确） | +1.8% / −15.3% |
+| **`BENCH_BLUR3K_6PASS`** | `1.20 ms`（`835.5 FPS`） | `1.08 ms`（`925.8 FPS`） | **`1.03 ms`（`968.6 FPS`）** | **+4.6% / +15.9%** |
+| **`BENCH_SUBMIT_SYNC_100`** | `36.58 µs/submit` | `27.70 µs/submit` | **`22.69 µs/submit`** | **−18.1% / −38.0%** |
+| **`BENCH_DISPATCH_INDEP_500`** | `2.07 µs/dispatch` | `2.03 µs/dispatch` | **`1.44 µs/dispatch`** | **−29.1% / −30.4%** |
+| **`BENCH_DISPATCH_RAW_500`** | `1.97 µs/dispatch` | `4.42 µs/dispatch` | **`3.61 µs/dispatch`** | −18.3% / +83.2% |
+| **Geekbench 7.1.2 Metal** | **`21,365`** | `12,450` | **`13,467`**（`13,474 / 13,467 / 13,313`） | **+8.2%** / −37.0% |
+| **Geekbench 7.1.2 OpenCL** | **`16,419`** | `12` | **`9,166`**（`9,196 / 9,157 / 9,166`） | 自 `12` 修复上线 / −44.2% |
+| **回归与精度校验** | `pixel_regression 21/21` | `358/358` + `21/21` | **`metal-conformance 358/358` + `pixel_regression 21/21` + `chk_f16_map 16/16`** | 0 失败、100% 比特精确 |
+
+> `0057-v7` 为针对 A7XX 计算循环的 `ir3` 三合一编译器优化（禁循环 `fmad` 进 Shared Reg + `ir3_ra` 奇偶 2-Bank 3-Way 冲突规避 + 纯浮点 2-Const preheader 提升），无洗源开销、寄存器占用零增长。
+
 ---
 
 ## 四、 仓库结构与核心引导配置说明
