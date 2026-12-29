@@ -17,10 +17,25 @@
 
 ---
 
-## 2. 必装：Adreno X1-85 原生 Metal V2 桌面加速插件（`NativeAdrenoMetalV2.bundle`）
+## 2. 必装：Adreno X1-85 原生 Metal 桌面加速插件（双模共存）
 
+本工程内置的 26C60 内核支持 **`x1e-native-metal=1`**（NativeMetal V2）与 **`x1e-native-metal=2`**（TurnipMetal v2，Metal 3 & 4，真机 358/358 全绿）双模并行共存，可在 UniXNU 启动菜单一键切换，互不覆盖：
+
+### 2.1 Mode 1：`NativeAdrenoMetalV2.bundle`（默认 `macos` 入口）
 - **出处**：[`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal) + [`Mesa`](https://gitlab.freedesktop.org/mesa/mesa) `ir3` + [`iicto/Snapdragon-Hackintosh`](https://github.com/iicto/Snapdragon-Hackintosh)（`tools/stage4-native-metal/`，含 Wave 3A–5A 无锁 Rust 后端、WG256 计算着色器、RenderBox `_RB4` 写回、D32S8 S8 平面视图与 Volatile 一致性回收）。
 - **构建与安装**：请按 [`iicto/Snapdragon-Hackintosh`](https://github.com/iicto/Snapdragon-Hackintosh) 中 `tools/stage4-native-metal/build-bundle-on-mac.sh` 与 `tools/macos/install-native-metal.sh` 在本机编译安装。
+
+### 2.2 Mode 2：`TurnipMetal.bundle`（`macos-turnip` 入口，Metal 3 & 4 推荐）
+- **出处**：基于 [`yzddmr6/TurnipMetal`](https://github.com/yzddmr6/TurnipMetal) 移植至 Adreno X1-85（`0x43050c01`）的 [`iicto/TurnipMetal-X1E`](https://github.com/iicto/TurnipMetal-X1E)，配合 [`iicto/Snapdragon-Hackintosh`](https://github.com/iicto/Snapdragon-Hackintosh)（`unified-20261226`）的 4 环硬件适配层与 GPU_SMMU PRR 支持，在 Yoga Slim 7x 真机达成 **`metal-conformance` 358/358 (100%) 全绿** 与 **407.3M rays/s** 硬件光线追踪。
+- **安装命令**（从 `iicto/TurnipMetal-X1E` 编译出 `TurnipMetal.bundle` 后，在 macOS 终端运行）：
+  ```bash
+  # 自动备份旧版、保留 Mode 1 的 NativeAdrenoMetalV2.bundle，并将 libAdrenoCompiler.dylib
+  # 放至 /System/Library/Caches/TurnipMetal/ 以满足 MTLCompilerService 沙箱读取（免改 SSV）：
+  sudo bash tools/install-macos-turnip.sh --bundle /path/to/TurnipMetal.bundle
+
+  # 如需卸载（同样无损保留 Mode 1）：
+  sudo bash tools/install-macos-turnip.sh --uninstall
+  ```
 
 ---
 

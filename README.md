@@ -4,7 +4,7 @@
   <img src="https://img.shields.io/badge/Bootloader-UniXNU%20%2B%20DarwinBoot-blue.svg" alt="UniXNU">
   <img src="https://img.shields.io/badge/macOS-27.3%20(26C60%20ARM64)-success.svg" alt="macOS 27.3">
   <img src="https://img.shields.io/badge/SoC-Snapdragon%20X%20Elite%20(X1E--78--100)-orange.svg" alt="Snapdragon X Elite">
-  <img src="https://img.shields.io/badge/GPU-Adreno%20X1--85%20(NativeMetal%20V2)-red.svg" alt="Adreno X1-85">
+  <img src="https://img.shields.io/badge/GPU-Adreno%20X1--85%20(NativeMetal%20V2%20%7C%20TurnipMetal%20358%2F358)-red.svg" alt="Adreno X1-85">
   <img src="https://img.shields.io/badge/Display-14.5%22%203K%20OLED%2090Hz%20HDR-brightgreen.svg" alt="3K OLED 90Hz">
   <img src="https://img.shields.io/badge/Deep%20Sleep-~1.37W%20(APSS%2099.89%25)-blueviolet.svg" alt="Deep Sleep">
 </p>
@@ -39,7 +39,7 @@
 | **系统版本** | `macOS 27.3`（`Build 26C60`，`Darwin 27.3.0 ARM64`） | 内核基于 Apple 开源 `xnu-12377.121.6`（`DEVELOPMENT_ARM64_BCM2837` 剥离 UBSan） |
 | **处理器** | Qualcomm Snapdragon X Elite `X1E-78-100` | 12 核 Oryon（3 簇 4+4+4），全核 SMP、SCMI 按簇调频与 TSENS v2 温控 |
 | **内存** | 32 GB LPDDR5X-8448 | 实测 CPU 内存带宽 `115 GB/s`，Wave 4B-2 Inner-Shareable 页表与内存优化 |
-| **图形处理器** | Qualcomm Adreno X1-85（`chip-id 0x43050a01`） | NativeMetal V2 原生桌面合成、双 Ring 抢占、LLCC SCID=9、Wave 5B 全局 App 在途限流 |
+| **图形处理器** | Qualcomm Adreno X1-85（`chip-id 0x43050c01`） | 支持 NativeMetal V2（`mode=1`）与 **TurnipMetal v2（`mode=2`，Metal 3 & 4 358/358 全绿、407.3M rays/s 光追、4 环抢占与 SMMU PRR）** 双模切换 |
 | **内置显示屏** | 14.5 寸三星 3K OLED（`ATNA45DC02-0`，`2944×1840`） | 原生 `60 / 90 Hz`、9 档 HiDPI、10-bit / HDR XDR（最高 `993 nit` 可选入口）、自动亮度与原彩 |
 | **无线网卡** | Qualcomm FastConnect 7800（`WCN7850`，PCIe 4） | Wi-Fi 7（WPA2/WPA3）、AWDL 隔空投送、MHI M3 休眠与 RDDM 故障自愈 |
 | **蓝牙** | Qualcomm WCN7850 UART BT（SE6 `3.2 Mbps`） | 模拟 Apple `BCM_20702B0`，支持 HFP / A2DP / HID / LE / Wave 5B CVSD/SCO HCI 路由 |
@@ -54,7 +54,7 @@
 | 模块 | 状态 | 实现程度与实机验收说明 |
 | :--- | :---: | :--- |
 | **Oryon 12 核 CPU 与调度** | ✅ | 全 12 核 SMP、`cpufreq=3` 按簇调频、`cpuidle=1` 硬件低功耗空闲、TSENS v2 温控、Wave 4B-2 补丁 `0034` Inner-Shareable 内存优化 |
-| **Adreno X1-85 原生 GPU** | ✅ | NativeMetal V2 硬件桌面合成 + OpenCL 计算；含 Wave 3A–5A 无锁 Rust 后端、Mesa `ir3` 调度优化、D32S8 独立 S8 平面、Volatile 一致性回收，及 **Wave 5B 合成器优先 App 在途限流（`debug.x1e_gpu_app_inflight=2`，WindowServer 直通 Ring 0）** |
+| **Adreno X1-85 原生 GPU** | ✅ | 双模并行：**Mode 1 (`x1e-native-metal=1`)** NativeMetal V2（Wave 3A–5B 无锁 Rust 后端 + 合成器优先 App 限流）；**Mode 2 (`x1e-native-metal=2`)** [**TurnipMetal v2**](https://github.com/iicto/TurnipMetal-X1E)（完整 Metal 3 & 4、系统编译服务 AIR→NIR→A7XX 机器码、4 环硬件抢占、硬件光追、网格着色器、瓦片着色器与 GPU_SMMU PRR 稀疏资源，真机 **`metal-conformance` 358/358 PASS**） |
 | **3K 90Hz OLED 与 HDR/XDR** | ✅ | 90 Hz 丝滑合成、自动亮度、原彩；`unixnu.toml` 提供 `macos`（标准高刷）与 `macos-hdr`（`993 nit` 原生 FP16 + eDP PQ HDR，源自 PR #116/#117）双入口 |
 | **深度睡眠与极速唤醒（R4.1）** | ✅ | 原生零跳板 `pd_mode=4`（11 次核 `PSCI_CPU_OFF` + 主核 30s QTMR 切片 `PSCI_CPU_SUSPEND 0x4200c354`）+ `rpmh_mask=0x546` + 三星 OLED `EL_ON3/GPIO70` 冷断电 + ADSP Power-Limits/SMP2P；合盖开盖秒亮，0 重启 0 误醒 |
 | **关机 / 重启防卡死（PR #29）** | ✅ | 修复 CDSP vnode `iocount` 泄漏 + XNU `0077`（`dk_shutdown_timeout_ms=6000`、`vfs_unmountall` 退避上限 `<=8s`、96B 阶段追踪、可撤防看门狗）+ 用户态 `com.x1e.shutdown-unmount` 1 秒内清理 FSKit/LIFS 挂载 |
@@ -124,6 +124,19 @@
 | **USB4 / 雷电 4 NVMe 硬盘盒（三口）** | — | **`40 Gb/s`（PCIe Gen3 x4），4 线程读 `2.62 GB/s`** | 全三口热插拔通过 |
 | **ThunderboltIP 雷电网桥（直连 Mac）** | — | **单流 TCP `17.1 Gb/s` / 四流 60s `16.6 Gb/s`** | 万兆级直连 |
 
+### 3.5 TurnipMetal v2（`x1e-native-metal=2`）Metal 3 & 4 全项验收（2026-12-29 真机实测）
+
+基于 [`yzddmr6/TurnipMetal`](https://github.com/yzddmr6/TurnipMetal) 深度适配 Adreno X1-85（A7XX / `0x43050c01`）的 [`iicto/TurnipMetal-X1E`](https://github.com/iicto/TurnipMetal-X1E) 与 [`iicto/Snapdragon-Hackintosh`](https://github.com/iicto/Snapdragon-Hackintosh)（`unified-20261226`）4 环内核适配层，在 Yoga Slim 7x 真机完成全套一致性与稳定性验收：
+
+| 验收项目 | 实机实测结果 | 关键底层实现与说明 |
+| :--- | :--- | :--- |
+| **`metal-conformance` 全集** | **358 / 358 PASS（100.0%，0 FAIL，耗时 1m35s）** | 完整覆盖 Metal 3 & 4：渲染、计算、SIMD 组、网格着色器、硬件光追、ICB 间接绘制、瓦片着色器、稀疏资源与故障隔离 |
+| **硬件光线追踪 `metal-rays`** | **407.3M rays/s** | Adreno X1-85 硬件光追单元原生求交，较 Phase 3（365.1M rays/s）再提升 **+11.6%** |
+| **A7XX 着色器与命令流专项修复** | **`simdgroups.*` 4/4、`meshes.*` 3/3、`indirect-commands.*` 全绿、`tiles.*` 3/3** | 编译器与内置着色器锁定 A7XX `threadsize_base=64`；pass 内 ICB 预取与 tile dispatch 走单线程 BR sysmem + 完整 CCU/Blit 缓存一致性 |
+| **GPU_SMMU PRR 硬件稀疏页** | **`sparse.*` 2/2 PASS** | 内核编程 `ARM_SMMU_GFX_PRR_CFG_LADDR/UADDR (0x6008/0x600C)` + `CB0_ACTLR |= (1<<5)`（实测日志 `ACTLR=0x303->0x323`），并在硬件恢复后持久化重编程 |
+| **长计算与故障自愈 `fault.*`** | **4 / 4 PASS**（含 `commands.a-dispatch-of-two-seconds`、`endless-kernel`、`bystanders-live-on`、`wild-pointer`、`metal4-feedback`） | Turnip 模式下禁用 RBBM 1.3s 挂起误杀中断，交由 `GpuScheduler::tick()` 抢占探针精准判定真挂起 |
+| **全测后 GPU 遥测健康度** | **`X1EGpuIrqTotal=33965`、`Resets=0`、`Slumber 44/44`、`Poisoned=No`** | 与 Mode 1 (`NativeAdrenoMetalV2.bundle`) 零冲突双模共存，支持 `tools/install-macos-turnip.sh` 一键安装/卸载 |
+
 ---
 
 ## 四、 仓库结构与核心引导配置说明
@@ -139,7 +152,7 @@ Lenovo-Yoga-Slim-7x-83ED-X1E-macOS27-Hackintosh/
 ├── EFI/
 │   └── UniXNU/
 │       ├── UniXNU.efi                # 实机验证版 UniXNU 引导器（SHA-256 已登记）
-│       ├── unixnu.toml               # 实机 Wave 5B 满血菜单配置（含 macos / macos-hdr / macos-dp / macos-safe）
+│       ├── unixnu.toml               # 实机 Wave 5B + TurnipMetal v2 菜单配置（含 macos / macos-turnip / macos-hdr / macos-dp / macos-safe）
 │       ├── Drivers/
 │       │   └── DarwinBoot.efi        # ARM64 XNU 引导加载器
 │       └── Payloads/
@@ -151,13 +164,15 @@ Lenovo-Yoga-Slim-7x-83ED-X1E-macOS27-Hackintosh/
 └── tools/
     ├── gen-identity.py               # 独立生成全新随机三码（Serial/MLB/ECID/MAC）的脱敏工具
     ├── deploy_esp.sh                 # 双保险备份 + 6 项红线检查 + 清页缓存 SHA-256 校验安全部署脚本
+    ├── install-macos-turnip.sh       # TurnipMetal.bundle 与编译器沙箱软链一键安装/卸载脚本（保留 Mode 1）
     ├── rollback_esp.sh               # 一键从备份目录回滚至旧版可开机 EFI 的应急脚本
     ├── strip_gpuaddon_join.py        # 剥离 NGPUADD2 (.gpuaddon) 中明文 join.txt 的离线脱敏工具
     └── verify_macos_health.sh        # macOS 端 Wave 5B 真机健康度与遥测一键体检脚本
 ```
 
 ### `EFI/UniXNU/unixnu.toml` 实机启动菜单一览
-- **`macos`（默认，2 秒自动进入）**：90 Hz 原生 Adreno Metal V2、Wi-Fi 7 + AWDL、蓝牙 + SCO、四扬声器 ADSP、OV02C10 摄像头、USB-C 全口、`x1e-sleep=1 x1e-gpu-slumber=1` 满血深度睡眠。
+- **`macos`（默认，2 秒自动进入）**：90 Hz 原生 Adreno Metal V2（`x1e-native-metal=1`）、Wi-Fi 7 + AWDL、蓝牙 + SCO、四扬声器 ADSP、OV02C10 摄像头、USB-C 全口、`x1e-sleep=1 x1e-gpu-slumber=1` 满血深度睡眠。
+- **`macos-turnip`**：90 Hz **TurnipMetal v2**（`x1e-native-metal=2`，Metal 3 & 4、358/358 全绿、407.3M rays/s 光追与 SMMU PRR；需先运行 `sudo bash tools/install-macos-turnip.sh` 安装 `TurnipMetal.bundle`）。
 - **`macos-hdr`**：在 `macos` 基础上启用 `x1e-hdr=1`（原生 FP16 + eDP PQ `993 nit` OLED HDR/XDR，移除 `x1e-fb-bgra=1`）。
 - **`macos-dp`**：启用 USB-C 外接显示（`x1e-dp-auto=3`、`x1e-ext=2`）及 5 分钟防黑屏看门狗（需先装 `x1e-dp0d` 与 `x1e-display-ready`）。
 - **`macos-safe`**：应急安全模式（60 Hz CPU 渲染，无可选外设驱动，用于排障救砖）。
@@ -166,7 +181,7 @@ Lenovo-Yoga-Slim-7x-83ED-X1E-macOS27-Hackintosh/
 ```text
 c362a180fb80bcfefc412a3e1ed5dbc566f85a18af5a2d24b6dee5f21301d434  EFI/UniXNU/UniXNU.efi
 cd599bd192018ac254e6846e02bf57e9a1e3735f70866a2d113e3bfb17f064fb  EFI/UniXNU/Drivers/DarwinBoot.efi
-0225ebbcc5ad2ef5f07cc5f3f66df30b6e6a5a359eb9a4b20efe9b4d3062a9a7  EFI/UniXNU/unixnu.toml
+05fa90b887feffd61545393770676c23e1c001963e126452f56fc30b442411fa  EFI/UniXNU/unixnu.toml
 ```
 
 ---
@@ -223,7 +238,8 @@ sudo PAYLOAD_DIR=/path/to/Snapdragon-Hackintosh/build/xnu-x1e/26C60/efi bash too
 | 组件 / 方向 | 出处仓库 | 说明与许可证 |
 | :--- | :--- | :--- |
 | **Yoga Slim 7x 原生 macOS 主线** | [`sqlsec/Snapdragon-Hackintosh`](https://github.com/sqlsec/Snapdragon-Hackintosh) | Yoga Slim 7x 83ED 引导链、XNU 补丁与全套原生 kext 上游主仓（MIT + NOTICE） |
-| **本机 Wave 1–5B & 深度睡眠优化源码仓** | [`iicto/Snapdragon-Hackintosh`](https://github.com/iicto/Snapdragon-Hackintosh)（`unified-20261226`） | 合入 Wave 1–5B 专项优化、深度睡眠 R1–R4.1 与 `0077` 26C60 上下文对齐的编译源码仓 |
+| **本机 Wave 1–5B、深度睡眠与 TurnipMetal 内核源码仓** | [`iicto/Snapdragon-Hackintosh`](https://github.com/iicto/Snapdragon-Hackintosh)（`unified-20261226`） | 合入 Wave 1–5B、深度睡眠 R1–R4.1、`0077` 26C60 对齐，以及 TurnipMetal v2 4 环适配层与 GPU_SMMU PRR 的编译源码仓 |
+| **TurnipMetal v2 用户态驱动与编译器（Adreno X1-85）** | [`yzddmr6/TurnipMetal`](https://github.com/yzddmr6/TurnipMetal) → [`iicto/TurnipMetal-X1E`](https://github.com/iicto/TurnipMetal-X1E) | Metal 3 & 4 完整驱动、AIR→NIR→A7XX 机器码编译器与 Mesa 补丁（BSD-2-Clause-Patent / MIT），X1-85 真机 358/358 全绿 |
 | **骁龙 8 Elite 跨平台优化上游（Wave 5B 核心来源）** | [`mccding/Snapdragon8Elite-Hackintosh`](https://github.com/mccding/Snapdragon8Elite-Hackintosh) | Wave 5B 三大专项（GPU 合成器优先限流、PR #29 关机防卡死、PR #32 蓝牙 SCO HCI 路由）的上游原创与验证仓库 |
 | **UEFI 引导与图形/Wi-Fi 框架** | [`UniXNU/UniXNU`](https://github.com/UniXNU/UniXNU) (`60f7305`)、[`UniXNU/DarwinBoot`](https://github.com/UniXNU/DarwinBoot) (`5243c68`)、[`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal) (`f884d7e`)、[`UniXNU/Ath12kWifi`](https://github.com/UniXNU/Ath12kWifi) (`61c3fac`) | ARM64 引导器、NativeMetal V2 图形后端（MIT / BSD-2-Clause-Patent）与 Wi-Fi 驱动框架（GPL-2.0） |
 | **I2C-HID 输入框架** | [`Snapintosh/SnapI2CHID`](https://github.com/Snapintosh/SnapI2CHID) | 键盘、多指触控板与触屏原生驱动底座（MIT） |
@@ -245,7 +261,8 @@ sudo PAYLOAD_DIR=/path/to/Snapdragon-Hackintosh/build/xnu-x1e/26C60/efi bash too
 | :--- | :--- | :--- |
 | **`X1EControlBar.app`** | [`iicto/Lenovo-Yoga-Slim-7x-X1EControlBar`](https://github.com/iicto/Lenovo-Yoga-Slim-7x-X1EControlBar) | 原生 macOS 菜单栏控制中心：PMIC 限充、EC63 静音温控、PLD 硬件分路功耗曲线、四扬声器音效工坊与降噪麦控制 |
 | **`X1EAudio.driver`（CoreAudio HAL）** | [`iicto/X1EAudio-MicNS`](https://github.com/iicto/X1EAudio-MicNS) | 四扬声器 DSP V2.1 主动分频 + RNNoise AI 降噪麦（0.15s 免密热调） |
-| **`NativeAdrenoMetalV2.bundle`** | [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal) + [`sqlsec/Snapdragon-Hackintosh`](https://github.com/sqlsec/Snapdragon-Hackintosh)（`tools/stage4-native-metal/`） | Adreno X1-85 原生 Metal 桌面加速与图形渲染插件 |
+| **`TurnipMetal.bundle`（Mode 2 推荐）** | [`iicto/TurnipMetal-X1E`](https://github.com/iicto/TurnipMetal-X1E)（基于 [`yzddmr6/TurnipMetal`](https://github.com/yzddmr6/TurnipMetal)） | Adreno X1-85 完整 Metal 3 & 4 驱动与编译器（358/358 全绿、硬件光追、SMMU PRR），通过 `tools/install-macos-turnip.sh` 安装 |
+| **`NativeAdrenoMetalV2.bundle`（Mode 1）** | [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal) + [`sqlsec/Snapdragon-Hackintosh`](https://github.com/sqlsec/Snapdragon-Hackintosh)（`tools/stage4-native-metal/`） | Adreno X1-85 原生 Metal 桌面加速与图形渲染插件 |
 | **`X1E Camera.app` & `X1E Camera Extension.app`** | [`sqlsec/Snapdragon-Hackintosh`](https://github.com/sqlsec/Snapdragon-Hackintosh)（`tools/stage5-camera/`） | OV02C10 前置摄像头查看器与 macOS CMIO 虚拟相机扩展 |
 | **`X1ERoundedCorners.app` / 灵动岛 / 紧凑菜单栏** | [`sqlsec/Snapdragon-Hackintosh`](https://github.com/sqlsec/Snapdragon-Hackintosh)（`tools/macos/rounded-corners/`、`dynamic_island.py`、`compact_menubar.py`） | 内置 3K OLED 屏幕圆角覆盖、按需灵动岛与 35 pt 矮菜单栏美化（可选） |
 

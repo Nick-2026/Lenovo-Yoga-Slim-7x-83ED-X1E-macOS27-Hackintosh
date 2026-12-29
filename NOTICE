@@ -20,7 +20,12 @@ Original scripts and documentation in this repository are licensed under the MIT
                - PR #29 (26C60 reboot/shutdown clean unmount & watchdog, post_install/x1e-shutdown-unmount/)
                - PR #32 (Bluetooth CVSD/SCO HCI routing & pacing)
 
-4. Companion macOS Applications & Extensions (referenced in README.md and post_install/README_POSTINSTALL.md)
+4. TurnipMetal v2 (Adreno X1-85 / A7XX Metal 3 & 4 Driver, tools/install-macos-turnip.sh)
+   - Upstream: https://github.com/yzddmr6/TurnipMetal
+               https://github.com/iicto/TurnipMetal-X1E (Adreno X1-85 / macOS 27.3 port)
+   - License: BSD-2-Clause-Patent (user-space driver & compiler) / MIT (kernel core & Mesa patches)
+
+5. Companion macOS Applications & Extensions (referenced in README.md and post_install/README_POSTINSTALL.md)
    - X1EControlBar: https://github.com/iicto/Lenovo-Yoga-Slim-7x-X1EControlBar
    - X1EAudio-MicNS (CoreAudio HAL + RNNoise): https://github.com/iicto/X1EAudio-MicNS
    - NativeMetal V2 & Mesa ir3: https://github.com/UniXNU/NativeMetal, https://gitlab.freedesktop.org/mesa/mesa
