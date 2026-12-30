@@ -124,7 +124,7 @@
 | **USB4 / 雷电 4 NVMe 硬盘盒（三口）** | — | **`40 Gb/s`（PCIe Gen3 x4），4 线程读 `2.62 GB/s`** | 全三口热插拔通过 |
 | **ThunderboltIP 雷电网桥（直连 Mac）** | — | **单流 TCP `17.1 Gb/s` / 四流 60s `16.6 Gb/s`** | 万兆级直连 |
 
-### 3.5 TurnipMetal v2（`x1e-native-metal=2`）Metal 3 & 4 全项验收（2026-12-29 真机实测）
+### 3.5 TurnipMetal v2（`x1e-native-metal=2`）Metal 3 & 4 全项验收（2026-12-29 ~ 2026-12-30 真机实测）
 
 基于 [`yzddmr6/TurnipMetal`](https://github.com/yzddmr6/TurnipMetal) 深度适配 Adreno X1-85（A7XX / `0x43050c01`）的 [`iicto/TurnipMetal-X1E`](https://github.com/iicto/TurnipMetal-X1E) 与 [`iicto/Snapdragon-Hackintosh`](https://github.com/iicto/Snapdragon-Hackintosh)（`unified-20261226`）4 环内核适配层，在 Yoga Slim 7x 真机完成全套一致性与稳定性验收：
 
@@ -137,23 +137,25 @@
 | **长计算与故障自愈 `fault.*`** | **4 / 4 PASS**（含 `commands.a-dispatch-of-two-seconds`、`endless-kernel`、`bystanders-live-on`、`wild-pointer`、`metal4-feedback`） | Turnip 模式下禁用 RBBM 1.3s 挂起误杀中断，交由 `GpuScheduler::tick()` 抢占探针精准判定真挂起 |
 | **全测后 GPU 遥测健康度** | **`X1EGpuIrqTotal=33965`、`Resets=0`、`Slumber 44/44`、`Poisoned=No`** | 与 Mode 1 (`NativeAdrenoMetalV2.bundle`) 零冲突双模共存，支持 `tools/install-macos-turnip.sh` 一键安装/卸载 |
 
-#### Mode 1 (`NativeMetal V2`) vs Mode 2 (`TurnipMetal v2`) 同机跑分对比（OPP11 3 轮中位数）
+#### Mode 1 (`NativeMetal V2`) vs Mode 2 (`TurnipMetal v2`) 同机跑分对比
 
-| 评测项 | Mode 1 (`NativeMetal V2`) | Mode 2 (`TurnipMetal` 初始适配) | Mode 2 (`TurnipMetal` + 128-wide + `0057-v7`) | 对比结论（v7 vs 初始 / vs Mode 1） |
-| :--- | ---: | ---: | ---: | :--- |
-| **`BENCH_ALU_FP32`** | `1.893 TFLOPS` | `0.559 TFLOPS` | **`3.669 TFLOPS`**（DCVS `3.673`） | **6.56× / 1.94×**（反超 Mode 1 近 2 倍） |
-| **`BENCH_ALU_FP16`** | `3.740 TFLOPS` | `0.580 TFLOPS` | **`4.268 TFLOPS`**（`f16_u4_constbuf` **`7.478`**） | **7.36× / +14.1%**（双速率满血） |
-| **`BENCH_BW_SCALAR` / `VEC4`** | `81.25 / 84.03 GB/s`（峰 `95.83`） | `70.59 / 68.51 GB/s` | **`96.44 / 93.86 GB/s`**（峰 `99.40 / 97.37`） | **+37.0% / +11.7%** |
-| **`BENCH_SGEMM_1024`** | `97.21 GFLOPS` | `80.81 GFLOPS` | **`82.29 GFLOPS`**（`C[0]=107.52` 精确） | +1.8% / −15.3% |
-| **`BENCH_BLUR3K_6PASS`** | `1.20 ms`（`835.5 FPS`） | `1.08 ms`（`925.8 FPS`） | **`1.03 ms`（`968.6 FPS`）** | **+4.6% / +15.9%** |
-| **`BENCH_SUBMIT_SYNC_100`** | `36.58 µs/submit` | `27.70 µs/submit` | **`22.69 µs/submit`** | **−18.1% / −38.0%** |
-| **`BENCH_DISPATCH_INDEP_500`** | `2.07 µs/dispatch` | `2.03 µs/dispatch` | **`1.44 µs/dispatch`** | **−29.1% / −30.4%** |
-| **`BENCH_DISPATCH_RAW_500`** | `1.97 µs/dispatch` | `4.42 µs/dispatch` | **`3.61 µs/dispatch`** | −18.3% / +83.2% |
-| **Geekbench 7.1.2 Metal** | **`21,365`** | `12,450` | **`13,467`**（`13,474 / 13,467 / 13,313`） | **+8.2%** / −37.0% |
-| **Geekbench 7.1.2 OpenCL** | **`16,419`** | `12` | **`9,166`**（`9,196 / 9,157 / 9,166`） | 自 `12` 修复上线 / −44.2% |
-| **回归与精度校验** | `pixel_regression 21/21` | `358/358` + `21/21` | **`metal-conformance 358/358` + `pixel_regression 21/21` + `chk_f16_map 16/16`** | 0 失败、100% 比特精确 |
+<sub>历史列为同机锁 OPP11 3 轮中位数；最新 `65dd592` 列为 `iicto/TurnipMetal-X1E` 纯净版在 AC 性能档（`ec_mode=21, power_profile=1, cpufreq_gov=3`，DCVS 未锁 OPP11）下的单轮全套验收实测。</sub>
 
-> `0057-v7` 为针对 A7XX 计算循环的 `ir3` 三合一编译器优化（禁循环 `fmad` 进 Shared Reg + `ir3_ra` 奇偶 2-Bank 3-Way 冲突规避 + 纯浮点 2-Const preheader 提升），无洗源开销、寄存器占用零增长。
+| 评测项 | Mode 1 (`NativeMetal V2`) | Mode 2 (`TurnipMetal` 初始适配) | Mode 2 (`128-wide` + `0057-v7`) | Mode 2 最新 (`RO-SSBO-ISAM` + 计算特化, `65dd592`) | 对比结论（最新 vs 初始 / vs `0057-v7` / vs Mode 1） |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`BENCH_ALU_FP32`** | `1.893 TFLOPS` | `0.559 TFLOPS` | `3.669 TFLOPS`（DCVS `3.673`） | **`3.743 TFLOPS`** | **6.70× / +2.0% / 1.98×**（反超 Mode 1 近 2 倍） |
+| **`BENCH_ALU_FP16`** | `3.740 TFLOPS` | `0.580 TFLOPS` | `4.268 TFLOPS`（`f16_u4_constbuf` `7.478`） | **`4.280 TFLOPS`** | **7.38× / +0.3% / +14.4%**（双速率满血） |
+| **`BENCH_BW_SCALAR` / `VEC4`** | `81.25 / 84.03 GB/s`（峰 `95.83`） | `70.59 / 68.51 GB/s` | **`96.44 / 93.86 GB/s`**（峰 `99.40 / 97.37`） | `66.14 / 71.01 GB/s`（DCVS） | 最新未锁 OPP11（锁 OPP11 见左列） |
+| **`BENCH_SGEMM_1024`** | `97.21 GFLOPS` | `80.81 GFLOPS` | `82.29 GFLOPS` | **`91.08 GFLOPS`**（`C[0]=107.52`, `isam=0xb`） | **+12.7% / +10.7%** / 达 Mode 1 `93.7%` |
+| **`BENCH_BLUR3K_6PASS`** | `1.20 ms`（`835.5 FPS`） | `1.08 ms`（`925.8 FPS`） | **`1.03 ms`（`968.6 FPS`）** | **`1.11 ms`（`900.7 FPS`）** | 快于 Mode 1（`−7.5%`） |
+| **`BENCH_SUBMIT_SYNC_100`** | `36.58 µs/submit` | `27.70 µs/submit` | **`22.69 µs/submit`** | **`30.79 µs/submit`** | 低于 Mode 1（**`−15.8%`**） |
+| **`BENCH_DISPATCH_INDEP_500`** | `2.07 µs/dispatch` | `2.03 µs/dispatch` | **`1.44 µs/dispatch`** | **`1.68 µs/dispatch`** | 快于 Mode 1（**`−18.8%`**） |
+| **`BENCH_DISPATCH_RAW_500`** | `1.97 µs/dispatch` | `4.42 µs/dispatch` | `3.61 µs/dispatch` | **`2.06 µs/dispatch`** | **−53.4% / −42.9%** / ≈ Mode 1 |
+| **Geekbench 7.1.2 Metal** | **`21,365`** | `12,450` | `13,467`（`13,474 / 13,467 / 13,313`） | **`15,660`** | **+25.8% / +16.3%** / −26.7% |
+| **Geekbench 7.1.2 OpenCL** | **`16,419`** | `12` | `9,166`（`9,196 / 9,157 / 9,166`） | **`11,365`** | **自 `12` 修复 / +24.0%** / −30.8% |
+| **回归与稳定性** | `pixel_regression 21/21` | `358/358` + `21/21` | `358/358` + `21/21` + `chk_f16_map 16/16` | **`358/358` + `21/21` + `0 GPU Reset`** | 全绿、`Poisoned=No` |
+
+> `0057-v7` 为针对 A7XX 计算循环的 `ir3` 三合一编译器优化（禁循环 `fmad` 进 Shared Reg + `ir3_ra` 奇偶 2-Bank 3-Way 冲突规避 + 纯浮点 2-Const preheader 提升）。最新纯净版 `65dd592` 基于上游 `v1.1.0` + Compute NIR 优化管线 + Mesa `0073`/`0074`，新增 `load_global_constant*` / `vec4` 参数记录合并切片与 `mov(load_const)` 穿透匹配、精准只读 `writtenBuffers` 收窄（解锁 MPS CNN 与消除虚假 barrier）、`ishl`/`imul` 32-bit 常量高位修复、只读 `load_ssbo` flatten、同 dispatch 别名防护及 tile shader 排除，使 Metal ISAM 激活率达 `98.6%`、OpenCL 达 `100.0%`。
 
 ---
 
