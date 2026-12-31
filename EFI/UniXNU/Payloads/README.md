@@ -11,11 +11,11 @@
 
 ---
 
-## 本机复现 Wave 5B `26C60` Payloads 完整步骤（Ubuntu ARM64）
+## 本机复现 `unified-20261230` `26C60` Payloads 完整步骤（Ubuntu ARM64）
 
-1. **拉取对应源码分支（Wave 5B + 深度睡眠 R4.1）**：
+1. **拉取最新统一源码分支（含 Wave 5B、深度睡眠 R4.1、USB 10 Gbps / USB4、PR `#151/#219/#224` 及 `onepluspad` 稳定性与调频优化）**：
    ```bash
-   git clone -b unified-20261226 https://github.com/iicto/Snapdragon-Hackintosh.git
+   git clone -b unified-20261230 https://github.com/iicto/Snapdragon-Hackintosh.git
    cd Snapdragon-Hackintosh
    ```
 2. **生成你自己的唯一三码与本机磁盘布局**（切勿复用他人 `config/machine.env`）：
@@ -24,10 +24,15 @@
    sudo python3 tools/detect-disk-layout.py /dev/nvme0n1 --write
    # 再按 docs/zh-CN/install.md 填入你本机的 X1E_ROOT_UUID 与 X1E_BOOT_UUID
    ```
-3. **执行 26C60 全量构建与自动化验真**：
+3. **执行 26C60 全量构建与自动化验真**（113 fileset、98 Apple kext UUID 全匹配）：
    ```bash
    export DVM_DIR=~/Documents/Github/xnulinux-dvm
    export X1E_KC_PROFILE=26C60
+   export X1E_CAMERA_LINUX=~/x1e-camera-linux
+   export X1E_USB4=1
+   export X1E_FRAME_WARN=16384
+   bash tools/stage1-kernel/prepare-tree.sh
+   bash tools/stage1-kernel/build-xnu-x1e.sh
    bash tools/stage1-kc/build-kc-x1e.sh
    python3 tools/stage1-kc/verify_26c60.py \
      build/xnu-x1e/26C60/efi/kc-x1e.macho \

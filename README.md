@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/Deep%20Sleep-~1.37W%20(APSS%2099.89%25)-blueviolet.svg" alt="Deep Sleep">
 </p>
 
-本仓库为 **联想 Yoga Slim 7x Gen 9（型号 `83ED` / 高通骁龙 X Elite `X1E-78-100` / 32 GB LPDDR5X / 三星 3K 90Hz OLED）** 整理并经实机全链路验收的 **macOS 27.3（Build `26C60`，Darwin `27.3.0 ARM64`）UniXNU EFI 引导配置与系统侧配套增强工程**（基于 **Wave 5B + 深度睡眠 R4.1** 实机成果）。
+本仓库为 **联想 Yoga Slim 7x Gen 9（型号 `83ED` / 高通骁龙 X Elite `X1E-78-100` / 32 GB LPDDR5X / 三星 3K 90Hz OLED）** 整理并经实机全链路验收的 **macOS 27.3（Build `26C60`，Darwin `27.3.0 ARM64`）UniXNU EFI 引导配置与系统侧配套增强工程**（基于 **`unified-20261230`（`076a042`）+ Wave 5B + 深度睡眠 R4.1 + USB 10 Gbps / USB4 + `onepluspad-2pro-macos` 稳定性与调频优化** 实机成果）。
 
 > [!IMPORTANT]
 > **开源使用前必读（架构边界、三码脱敏与合规声明）**：
@@ -60,10 +60,10 @@
 | **关机 / 重启防卡死（PR #29）** | ✅ | 修复 CDSP vnode `iocount` 泄漏 + XNU `0077`（`dk_shutdown_timeout_ms=6000`、`vfs_unmountall` 退避上限 `<=8s`、96B 阶段追踪、可撤防看门狗）+ 用户态 `com.x1e.shutdown-unmount` 1 秒内清理 FSKit/LIFS 挂载 |
 | **Wi-Fi 7 与 AirDrop 隔空投送** | ✅ | WPA2/WPA3、菜单栏选网、开机自动连接、休眠 MHI M3 秒连、RDDM 崩溃退避自愈；与 Mac 双向隔空投送实测 `~50–54 MB/s` |
 | **蓝牙与 SCO 语音（PR #32）** | ✅ | 键盘/鼠标/耳机立体声正常；Wave 5B 新增独立零栈帧 SCO 队列、`0x0428→0x043d` 扩展还原与 3.75 ms 节拍控制，实机 `sysctl -b debug.x1e_bt_stats` `sco:` 通道上线、`ovf=0 tx_to=0 faults=0` |
-| **四扬声器与 AI 降噪麦克风** | ✅ | 原生 ADSP/AudioReach + 配套 [`X1EAudio-MicNS`](https://github.com/iicto/X1EAudio-MicNS) 四扬声器主动分频与 RNNoise AI 降噪麦，睡眠期全撤 13 路 PRM + 3 路 LDO |
+| **四扬声器与 AI 降噪麦克风** | ✅ | 原生 ADSP/AudioReach + 配套 [`X1EAudio-MicNS`](https://github.com/iicto/X1EAudio-MicNS) **`v2.3.0`**（Pre-DSP Float32 混音母线 + 跨深睡连续时钟自动重锚，根治跨深睡与多客户端并发爆音/回音），睡眠期全撤 13 路 PRM + 3 路 LDO |
 | **键盘 / 触控板 / 触摸屏** | ✅ | 原生多指手势与 10 点触屏绑定内屏（基于 SnapI2CHID） |
 | **NVMe SSD 与 APFS** | ✅ | 内置 SSD 原生读写，带 LBA 白名单写保护，睡眠期进入 `PS4 (3mW) + ASPM L1SS` |
-| **USB 3 / 外接 4K120 / USB4** | ✅ | 三口正反盲插 5 Gb/s USB3；三口 USB-C DP 外屏最高 `3840×2400 @ 120Hz`（0 欠载）与一线通触控屏；`X1E_USB4=1` 可选启用三口 `40 Gb/s` 雷电 4 / ThunderboltIP |
+| **USB 3.2 Gen 2 (10 Gbps) / 外接 4K120 / USB4** | ✅ | 三口正反盲插 **10 Gbps** USB 3.2 Gen 2（已修复 `route-ir0` U3 死锁与 DWC3 `GRXTHRCFG` 限速，实测裸盘读 `887.8 MB/s` / exFAT 写 `491.3 MB/s`）；三口 USB-C DP 外屏最高 `3840×2400 @ 120Hz`（0 欠载）；`X1E_USB4=1` 启用 `com.x1e.driver.Usb4 1.0.0`（`40 Gb/s` 雷电 3/4） |
 | **4K 视频硬解硬编（VPU33）** | ✅ | H.264 / HEVC 硬编硬解，VP9 / AV1 硬解，支持动态 OPP 与 8-bit 零拷贝 SMMU |
 | **电池 / EC 温控 / 限充** | ✅ | 完整电量/循环/健康度与原始 `mWh` 标尺（`debug.x1e_batt_raw`），配合 [`X1EControlBar`](https://github.com/iicto/Lenovo-Yoga-Slim-7x-X1EControlBar) 实现 PMIC 限充与 EC63 静音温控 |
 | **OV02C10 前置摄像头** | ✅ | 配合 `X1E Camera Extension` 在 Photo Booth / FaceTime 正常取流，遵守物理隐私开关 |
@@ -83,7 +83,7 @@
 | **Geekbench 7.1 CPU 单核** | **2,219** | 2,119 | — | 领先 Win11 **+4.7%** |
 | **Geekbench 7.1 CPU 多核** | **16,025** | 14,967 | 12,404 | 领先 Win11 **+7.1%** / Linux **+29.2%** |
 | **Geekbench 7.1 GPU Metal（纯 GPU）** | **20,999** | — | — | 约为同机 Win11 GPU 得分 **1.3×** |
-| **Geekbench 7.1 GPU Metal（NPU 协同）** | **22,418** | — | — | 开启 `NM_V2_NPU_OFFLOAD=1` 较基线 **+7.1% ~ +9.6%** |
+| **Geekbench 7.1 GPU Metal（NPU 协同）** | **23,849 ~ 24,591** | — | — | 开启 `NM_V2_NPU_OFFLOAD=1`（VPU-first 初始化后）较纯 GPU 最高 **+12%** |
 | **Geekbench 7.1 GPU OpenCL** | **15,984** | 15,910 | — | **100.5%**（反超同机 Win11） |
 | **CPU 内存带宽 / GPU 显存带宽** | **115 GB/s / 97 GB/s** | 115 GB/s | — | 与原厂 Win11 持平 |
 | **90Hz 桌面毛玻璃拖窗帧率（Safari）** | **90.02 FPS** | — | — | `1% low = 87.58 FPS`，`0%` 帧超过 `16 ms` |
@@ -122,6 +122,9 @@
 | **隔空投送 AirDrop（Mac → Yoga）** | `135 MB / 172.8 s`（`0.8 MB/s`） | **`108.7 MB / 2.0 s`（`~54 MB/s`）** | 约 **67×** |
 | **外接 USB-C 显示器（左上口）** | `3840×2400 @ 60 Hz` | **`3840×2400 @ 120 Hz`（HBR3 4-lane，0 欠载）** | 刷新率 **2×** |
 | **USB4 / 雷电 4 NVMe 硬盘盒（三口）** | — | **`40 Gb/s`（PCIe Gen3 x4），4 线程读 `2.62 GB/s`** | 全三口热插拔通过 |
+| **USB 3.2 Gen 2 移动硬盘（RTL9210）** | 读 `42.5 MB/s` / 写 `32.3 MB/s` | **协商 `10 Gbps`：裸盘读 `887.8 MB/s` / exFAT 写 `491.3 MB/s`** | **15× ~ 21×** |
+| **GPU 繁忙期新建纹理（PR `#219`）** | 中位数 `~1,240 µs` | **`228 µs`（1,627 张纹理，P90 `497 µs`）** | 快 **5.4×** |
+| **16 MB `madvise(MADV_FREE_REUSABLE)`（PR `#151` / `0087`）** | `~3.1 ms` | **`0.922 ms`（`__ARM_RANGE_TLBI__` ≥128 页批量刷新）** | 快 **3.4×** |
 | **ThunderboltIP 雷电网桥（直连 Mac）** | — | **单流 TCP `17.1 Gb/s` / 四流 60s `16.6 Gb/s`** | 万兆级直连 |
 
 ### 3.5 TurnipMetal v2（`x1e-native-metal=2`）Metal 3 & 4 全项验收（2026-12-29 ~ 2026-12-30 真机实测）
@@ -156,6 +159,19 @@
 | **回归与稳定性** | `pixel_regression 21/21` | `358/358` + `21/21` | `358/358` + `21/21` + `chk_f16_map 16/16` | **`358/358` + `21/21` + `0 GPU Reset`** | 全绿、`Poisoned=No` |
 
 > `0057-v7` 为针对 A7XX 计算循环的 `ir3` 三合一编译器优化（禁循环 `fmad` 进 Shared Reg + `ir3_ra` 奇偶 2-Bank 3-Way 冲突规避 + 纯浮点 2-Const preheader 提升）。最新纯净版 `65dd592` 基于上游 `v1.1.0` + Compute NIR 优化管线 + Mesa `0073`/`0074`，新增 `load_global_constant*` / `vec4` 参数记录合并切片与 `mov(load_const)` 穿透匹配、精准只读 `writtenBuffers` 收窄（解锁 MPS CNN 与消除虚假 barrier）、`ishl`/`imul` 32-bit 常量高位修复、只读 `load_ssbo` flatten、同 dispatch 别名防护及 tile shader 排除，使 Metal ISAM 激活率达 `98.6%`、OpenCL 达 `100.0%`。
+
+### 3.6 `unified-20261230`（`076a042`）统一权威内核与 `onepluspad-2pro-macos` 优化验收（2026-12-31 实机全绿）
+
+最新统一源码仓 [`iicto/Snapdragon-Hackintosh@unified-20261230`](https://github.com/iicto/Snapdragon-Hackintosh/tree/unified-20261230)（`076a042`）已消除历史多树分叉，全量编入 **86 个 XNU 补丁（`0001..0087`，剔除冗余 `0078`）+ 113 fileset + 98 Apple kext UUID 全匹配**，实机验收 `0` `.panic`、`Wifi`/`Camera`/`Usb4 1.0.0`/`AdrenoProbe` 全在线：
+
+| 优化项 | 来源 | 核心改进与实机效果 |
+| :--- | :--- | :--- |
+| **GPU 去默认锁 + 大显存后台释放 + 范围 TLB** | `sqlsec` PR `#219` / `#224` / `#151 (0087)` | `WaitFence` 不再阻塞新建纹理（`228 µs`，快 **5.4×**）；`>1 MiB` 显存释放移交内核后台线程不卡 WindowServer；`madvise` 16 MB 降至 **`0.922 ms`**（快 **3.4×**） |
+| **USB 3.2 Gen 2 (10 Gbps) 与 USB4 1.0.0** | `unified-20261230` + `sqlsec` PR `#133` | 修复 `regWrite32 & 0xfffu`、`route-ir0` 1 ms U3 guardian 与三口 DWC3 `GRXTHRCFG` bit 26 限速，RTL9210 满血 `10 Gbps`（读 `887.8 MB/s` / 写 `491.3 MB/s`） |
+| **显示队列防双光标残留** | `yzddmr6/onepluspad-2pro-macos@b8dd03f` | `X1EGopDisplay::clean_queue_gated()` 仅清理已 abort 的 swap，杜绝系统隐藏光标时误丢帧导致双光标残留 |
+| **GPU DCVS 三态调频 + 视频防飙频** | `yzddmr6/onepluspad-2pro-macos@c457af4` + `3b47a26` | 无显示帧 `>70 ms` 纯计算负载将目标负载收紧至 `45%`（`BusyAlone`）迅速拉频；看视频夹杂偶发字幕/状态栏重绘改为 `slowStreak - 2` 滞回，不再反复打断视频低频 |
+| **蓝牙 `0x2005` 确认 + Wi-Fi 独立扫描游标** | `yzddmr6/onepluspad-2pro-macos` PR `#1086` + `#1131` | 蓝牙 `LE Set Random Address` 仅在控制器 CC/CS 成功后确认；Wi-Fi 新增 8 槽 per-thread `WifiScanReader.h`（2-tick 回收 + LRU）根治并发读取 `kScanResult` 踩游标，同时修复 `X1EWifi.cpp` `gStatsText` 空指针隐患 |
+| **CoreAudio HAL `X1EAudio.driver v2.3.0`** | [`iicto/X1EAudio-MicNS@d0e514c`](https://github.com/iicto/X1EAudio-MicNS) | Pre-DSP Float32 时间轴混音母线 + 跨深睡 `mach_continuous_time()` 自动重锚，ASan/UBSan/TSan 10/10 PASS，彻底根治跨深睡与多客户端并发爆音/回音 |
 
 ---
 
@@ -211,16 +227,22 @@ cd599bd192018ac254e6846e02bf57e9a1e3735f70866a2d113e3bfb17f064fb  EFI/UniXNU/Dri
 ### 1. 生成本机唯一三码并编译专属 Payloads
 详细步骤见 [EFI/UniXNU/Payloads/README.md](EFI/UniXNU/Payloads/README.md)：
 ```bash
-# 1) 先克隆本机优化源码主仓（Ubuntu ARM64 宿主环境）
-git clone -b unified-20261226 https://github.com/iicto/Snapdragon-Hackintosh.git
+# 1) 先克隆本机优化源码主仓（Ubuntu ARM64 宿主环境，unified-20261230 权威分支）
+git clone -b unified-20261230 https://github.com/iicto/Snapdragon-Hackintosh.git
 cd Snapdragon-Hackintosh
 
 # 2) 生成完全属于你本机的全新三码与磁盘布局（严禁复用他人 machine.env）
 python3 tools/gen-identity.py
 sudo python3 tools/detect-disk-layout.py /dev/nvme0n1 --write
 
-# 3) 按官方教程编译 26C60 内核集合（KC）、ADT 与本地固件 addon
+# 3) 按官方教程编译 26C60 内核集合（KC）、ADT 与本地固件 addon（含 USB4 与 Camera）
+export DVM_DIR=~/Documents/Github/xnulinux-dvm
 export X1E_KC_PROFILE=26C60
+export X1E_CAMERA_LINUX=~/x1e-camera-linux
+export X1E_USB4=1
+export X1E_FRAME_WARN=16384
+bash tools/stage1-kernel/prepare-tree.sh
+bash tools/stage1-kernel/build-xnu-x1e.sh
 bash tools/stage1-kc/build-kc-x1e.sh
 ```
 > 若你在本地打包 `kc-x1e.macho.gpuaddon` 时曾加入过 `join.txt`，留档或移交前务必用本仓库提供的 `python3 tools/strip_gpuaddon_join.py` 剥离明文 Wi-Fi 密码。
@@ -258,7 +280,7 @@ sudo PAYLOAD_DIR=/path/to/Snapdragon-Hackintosh/build/xnu-x1e/26C60/efi bash too
 | 组件 / 方向 | 出处仓库 | 说明与许可证 |
 | :--- | :--- | :--- |
 | **Yoga Slim 7x 原生 macOS 主线** | [`sqlsec/Snapdragon-Hackintosh`](https://github.com/sqlsec/Snapdragon-Hackintosh) | Yoga Slim 7x 83ED 引导链、XNU 补丁与全套原生 kext 上游主仓（MIT + NOTICE） |
-| **本机 Wave 1–5B、深度睡眠与 TurnipMetal 内核源码仓** | [`iicto/Snapdragon-Hackintosh`](https://github.com/iicto/Snapdragon-Hackintosh)（`unified-20261226`） | 合入 Wave 1–5B、深度睡眠 R1–R4.1、`0077` 26C60 对齐，以及 TurnipMetal v2 4 环适配层与 GPU_SMMU PRR 的编译源码仓 |
+| **本机统一内核源码仓（Wave 1–5B + 深度睡眠 + USB 10G/USB4 + `onepluspad` 优化）** | [`iicto/Snapdragon-Hackintosh`](https://github.com/iicto/Snapdragon-Hackintosh/tree/unified-20261230)（`unified-20261230`） | 单一权威编译源码仓（已收口三棵树分叉，含 86 个 XNU 补丁、Turnip 4 环看门狗、`sqlsec` PR `#133/#151/#219/#224` 与 `onepluspad-2pro-macos` 稳定性/调频优化） |
 | **TurnipMetal v2 用户态驱动与编译器（Adreno X1-85）** | [`yzddmr6/TurnipMetal`](https://github.com/yzddmr6/TurnipMetal) → [`iicto/TurnipMetal-X1E`](https://github.com/iicto/TurnipMetal-X1E) | Metal 3 & 4 完整驱动、AIR→NIR→A7XX 机器码编译器与 Mesa 补丁（BSD-2-Clause-Patent / MIT），X1-85 真机 358/358 全绿 |
 | **骁龙 8 Elite 跨平台优化上游（Wave 5B 核心来源）** | [`mccding/Snapdragon8Elite-Hackintosh`](https://github.com/mccding/Snapdragon8Elite-Hackintosh) | Wave 5B 三大专项（GPU 合成器优先限流、PR #29 关机防卡死、PR #32 蓝牙 SCO HCI 路由）的上游原创与验证仓库 |
 | **UEFI 引导与图形/Wi-Fi 框架** | [`UniXNU/UniXNU`](https://github.com/UniXNU/UniXNU) (`60f7305`)、[`UniXNU/DarwinBoot`](https://github.com/UniXNU/DarwinBoot) (`5243c68`)、[`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal) (`f884d7e`)、[`UniXNU/Ath12kWifi`](https://github.com/UniXNU/Ath12kWifi) (`61c3fac`) | ARM64 引导器、NativeMetal V2 图形后端（MIT / BSD-2-Clause-Patent）与 Wi-Fi 驱动框架（GPL-2.0） |
@@ -274,6 +296,8 @@ sudo PAYLOAD_DIR=/path/to/Snapdragon-Hackintosh/build/xnu-x1e/26C60/efi bash too
 | **PR #32（蓝牙 CVSD/SCO 走 HCI 路由）** | [`mccding/Snapdragon8Elite-Hackintosh#32`](https://github.com/mccding/Snapdragon8Elite-Hackintosh/pull/32) | 移植适配至 X1E：`X1EGeniUart` 超时快照 + `X1EBtH4` / `X1EBluetooth` 独立零栈帧 SCO 队列、`0x0428→0x043d` 扩展还原与 3.75 ms 节拍控制 |
 | **PR #116 / #117（原生 993 nit OLED HDR/XDR）** | [`sqlsec/Snapdragon-Hackintosh`](https://github.com/sqlsec/Snapdragon-Hackintosh) | DPU 9.2 零拷贝 FP16 扫描输出 + 三星 OLED eDP PQ HDR/XDR 管线（`macos-hdr` 入口） |
 | **社区修复合集（`#10`, `#21–#25`, `#27–#30`, `#34–#35`, `#44–#46`, `#59`, `#65`）** | [`sqlsec/Snapdragon-Hackintosh/pulls`](https://github.com/sqlsec/Snapdragon-Hackintosh/pulls)（例：[#59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)、[#65](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/65)） | Photos XR / Color LCD 缩略图修复、SMMU GR0 偏移修正、`mockfs` 类型号修复、ELAN 触控板支持、USB4/雷电 4 与紧凑菜单栏社区验证 |
+| **PR `#133` / `#151` / `#219` / `#224`（USB4、范围 TLB、GPU 无锁建纹理与大显存后台释放）** | [`sqlsec/Snapdragon-Hackintosh/pulls`](https://github.com/sqlsec/Snapdragon-Hackintosh/pulls) | 启用 `com.x1e.driver.Usb4 1.0.0`、`0087` 范围 TLB 批量刷新（`madvise` 快 3.4×）、`WaitFence` 去锁建纹理（快 5.4×）与 `>1 MiB` 后台释放 |
+| **`b8dd03f` / `c457af4` / `3b47a26` / PR `#1086` / `#1131`** | [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) | 移植适配至 X1E：显示防双光标残留、GPU DCVS `BusyAlone=45%` + 视频夹杂 UI 滞回防飙频、蓝牙 `0x2005` 控制器真实确认与 Wi-Fi 每线程独立扫描游标（`WifiScanReader.h`） |
 | **NativeMetal V2 & Mesa `ir3`（Wave 3A–5A）** | [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal)（`80620fe`、`42dc219`、`f110aaa`、`b70652b`、`2c77683`、`5a3b1bf`、`98df874`、`6001811`）+ [`Mesa`](https://gitlab.freedesktop.org/mesa/mesa) `85fda3b` | 无锁 Rust 后端、Volatile BO 回收、WG256 计算着色器重编、RenderBox `_RB4` 双向写回、D32S8 S8 平面视图重靶向与 `ir3` 稀疏 liveness 调度 |
 
 ### 6.3 实机配套开源 APP 与系统扩展出处
