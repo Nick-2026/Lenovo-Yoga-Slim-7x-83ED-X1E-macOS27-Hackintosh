@@ -13,7 +13,7 @@
 
 ## 本机复现 `unified-20261230` `26C60` Payloads 完整步骤（Ubuntu ARM64）
 
-1. **拉取最新统一源码分支（含 Wave 5B、深度睡眠 R4.1、USB 10 Gbps / USB4、GPU Slumber 滞回、MEMLAT 自动调档、上游 Metal PR `#227–#229/#239–#240`、`4161c8d` panic 热修复及 `850f92c`/`411b636` `LC_UUID` 按内容重算）**：
+1. **拉取最新统一源码分支（含 Wave 5B、深度睡眠 R4.1、USB 10 Gbps / USB4、GPU Slumber 滞回、MEMLAT 自动调档与 `memlat_floor` 默认开启、睡眠/USB GDSC 与 NVMe/GPU 加固、上游 Metal PR `#227–#229/#239–#240`、`4161c8d` panic 热修复、`850f92c`/`411b636` `LC_UUID` 按内容重算及 `8f1d883`/`650d955` Metal Bundle 增量与测试适配）**：
    ```bash
    git clone -b unified-20261230 https://github.com/iicto/Snapdragon-Hackintosh.git
    cd Snapdragon-Hackintosh

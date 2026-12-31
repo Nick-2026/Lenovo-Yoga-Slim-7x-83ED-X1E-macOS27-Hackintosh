@@ -1,0 +1,1153 @@
+From 8f1d883090a73a01372b187133786bd52b9230f8 Mon Sep 17 00:00:00 2001
+From: yy <yy@Mi-MacBook-Pro.local>
+Date: Fri, 1 Jan 2027 00:06:16 +0800
+Subject: [PATCH 14/15] =?UTF-8?q?feat(metal):=20=E8=BF=81=E5=85=A5=20512c5?=
+ =?UTF-8?q?d5/5f16a4a=20=E5=A2=9E=E9=87=8F=E8=87=B3=20prepare-*.py=20?=
+ =?UTF-8?q?=E5=B9=B6=E4=BF=AE=E5=A4=8D=E4=B8=89=E5=A4=84=E6=B5=8B=E8=AF=95?=
+ =?UTF-8?q?=E9=94=9A=E7=82=B9=E5=86=B2=E7=AA=81?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../prepare-air-sources.py                    | 186 +++++++-
+ tools/stage4-native-metal/prepare-frontend.py | 401 ++++++++++++++++++
+ .../prepare-pm4-sources.py                    | 398 +++++++++++++++++
+ .../test_dynamic_scanout_ubwc.py              |   8 +-
+ .../test_gl_bgfx_compat.py                    |  14 +-
+ .../test_gl_mipmap_target_arch.py             |  13 +-
+ .../test_iosurface_index_and_pr222_203.py     |   2 +-
+ 7 files changed, 1014 insertions(+), 8 deletions(-)
+
+diff --git a/tools/stage4-native-metal/prepare-air-sources.py b/tools/stage4-native-metal/prepare-air-sources.py
+index f414512..5eb707e 100644
+--- a/tools/stage4-native-metal/prepare-air-sources.py
++++ b/tools/stage4-native-metal/prepare-air-sources.py
+@@ -641,8 +641,22 @@ def cabi_source(text):
+     if (ctx->ir3->gen >= 7) {""",
+     )
+     return replace_once(text, "    return sRev.c_str();", """
+-    static const std::string sYogaRev = sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math+pr184-shared-ro-isam";
+-    return sYogaRev.c_str();""")
++    const char *no_sl_env = std::getenv("NM_AIR_NO_UNROLL_SHORT_LOOPS");
++    const bool no_short_loop = (no_sl_env && no_sl_env[0] == '1' && no_sl_env[1] == '\\0');
++    const char *no_f16_div_env = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
++    const bool no_f16_div = (no_f16_div_env && no_f16_div_env[0] && no_f16_div_env[0] != '0');
++    if (!no_f16_div && !no_short_loop) {
++        static const std::string kYogaBase = sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math+pr184-shared-ro-isam";
++        return kYogaBase.c_str();
++    }
++    static const std::string kYogaVariants[4] = {
++        sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math+pr184-shared-ro-isam",
++        sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math+pr184-shared-ro-isam-nof16div",
++        sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math+pr184-shared-ro-isam-noshortloop",
++        sRev + "+x1e-depth2-ordered-mips+loopfmad1+wg32+w4b-wg256-rog1+pr204-sgm32-mtbl-math+pr184-shared-ro-isam-nof16div-noshortloop",
++    };
++    const unsigned mask = (no_f16_div ? 1u : 0u) | (no_short_loop ? 2u : 0u);
++    return kYogaVariants[mask].c_str();""")
+ 
+ 
+ def bitcode_reader_source(text):
+@@ -890,11 +904,177 @@ static inline bool x1e_shared_ro_ssbo_slot_safe(const X1ERoSsboBindingAnalysis &
+ 
+     text = replace_once(text, old_promote_body, new_promote_body)
+     # Both FTZ passes widen the runtime divisor. Preserve the local explicit opt-out.
+-    return replace_once(text, "            promote_fp16_subnormal_chains(s);", '''
++    text = replace_once(text, "            promote_fp16_subnormal_chains(s);", '''
+             // Both FTZ passes widen the runtime divisor. Preserve the local explicit opt-out.
+             const char *opt_out = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
+             if (!opt_out || !opt_out[0] || opt_out[0] == '0')
+                 promote_fp16_subnormal_chains(s);''')
++    # PR #221 (5f16a4a): short-loop unroll 6 hardenings (escape hatch, null checks,
++    # preheader block-type guard, 64-bit cost overflow, stack FoldsChecker, early break).
++    text = replace_once(
++        text,
++        """// LLVM turns `for (i = 0; i < 2; i++)` into a loop driven by a boolean phi that is one constant on the first
++// iteration and the other one afterwards. nir_loop_analyze only understands comparisons with a counter, so such a loop
++// has no known trip count and is never unrolled. Give it a counter.
++bool canonicalize_first_iteration_loops(nir_shader *nir) {
++    bool progress = false;
++    nir_foreach_function_impl(impl, nir) {
++        bool impl_progress = false;
++        nir_foreach_block(header, impl) {
++            nir_cf_node *parent = header->cf_node.parent;
++            if (parent->type != nir_cf_node_loop) continue;
++            nir_loop *loop = nir_cf_node_as_loop(parent);
++            if (nir_loop_first_block(loop) != header || nir_loop_has_continue_construct(loop)) continue;
++            nir_block *preheader = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));""",
++        """static inline bool x1e_short_loop_unroll_disabled_eval(const char *env) {
++    return env && env[0] == '1' && env[1] == '\\0';
++}
++
++static inline bool x1e_short_loop_cost_within_budget(uint32_t instr_cost,
++                                                     uint32_t max_trip_count,
++                                                     uint32_t max_trips,
++                                                     uint64_t max_cost) {
++    if (max_trip_count > max_trips) return false;
++    return static_cast<uint64_t>(instr_cost) * (static_cast<uint64_t>(max_trip_count) + 1ULL) <= max_cost;
++}
++
++// LLVM turns `for (i = 0; i < 2; i++)` into a loop driven by a boolean phi that is one constant on the first
++// iteration and the other one afterwards. nir_loop_analyze only understands comparisons with a counter, so such a loop
++// has no known trip count and is never unrolled. Give it a counter.
++bool canonicalize_first_iteration_loops(nir_shader *nir) {
++    if (!nir || x1e_short_loop_unroll_disabled_eval(std::getenv("NM_AIR_NO_UNROLL_SHORT_LOOPS"))) {
++        return false;
++    }
++    bool progress = false;
++    nir_foreach_function_impl(impl, nir) {
++        bool impl_progress = false;
++        nir_foreach_block(header, impl) {
++            nir_cf_node *parent = header->cf_node.parent;
++            if (!parent || parent->type != nir_cf_node_loop) continue;
++            nir_loop *loop = nir_cf_node_as_loop(parent);
++            if (nir_loop_first_block(loop) != header || nir_loop_has_continue_construct(loop)) continue;
++            nir_cf_node *prev_node = nir_cf_node_prev(&loop->cf_node);
++            if (!prev_node || prev_node->type != nir_cf_node_block) continue;
++            nir_block *preheader = nir_cf_node_as_block(prev_node);""",
++    )
++    text = replace_once(
++        text,
++        """void unroll_short_loops_over_local_arrays(nir_shader *nir) {
++    constexpr unsigned kMaxTrips = 4u;
++    constexpr unsigned kMaxCost = 8192u;
++    nir_foreach_function_impl(impl, nir) {
++        nir_metadata_require(impl, nir_metadata_loop_analysis, nir->options->force_indirect_unrolling,
++                             nir->options->force_indirect_unrolling_sampler);
++        nir_foreach_block(header, impl) {
++            nir_cf_node *parent = header->cf_node.parent;
++            if (parent->type != nir_cf_node_loop) continue;
++            nir_loop *loop = nir_cf_node_as_loop(parent);
++            const nir_loop_info *info = loop->info;
++            if (nir_loop_first_block(loop) != header || loop->control != nir_loop_control_none || !info ||
++                !info->exact_trip_count_known || info->max_trip_count > kMaxTrips ||
++                info->instr_cost * (info->max_trip_count + 1u) > kMaxCost)
++                continue;
++
++            // Made of constants and of header phis that start at a constant and are updated with constants.
++            std::function<bool(nir_def *, unsigned)> folds = [&](nir_def *def, unsigned depth) -> bool {
++                if (nir_def_is_const(def)) return true;
++                if (depth == 0u) return false;
++                nir_instr *instr = nir_def_instr(def);
++                if (instr->type == nir_instr_type_phi) {
++                    if (instr->block != header) return false;
++                    nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
++                        if (nir_src_is_const(src->src)) continue;
++                        nir_instr *update = nir_def_instr(src->src.ssa);
++                        if (update->type != nir_instr_type_alu) return false;
++                        nir_alu_instr *alu = nir_instr_as_alu(update);
++                        for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
++                            if (alu->src[i].src.ssa != def && !nir_src_is_const(alu->src[i].src)) return false;
++                    }
++                    return true;
++                }
++                if (instr->type != nir_instr_type_alu) return false;
++                nir_alu_instr *alu = nir_instr_as_alu(instr);
++                for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
++                    if (!folds(alu->src[i].src.ssa, depth - 1u)) return false;
++                return true;
++            };
++            bool helps = false;
++            nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++                nir_foreach_instr(instr, block) {
++                    if (instr->type != nir_instr_type_deref) continue;
++                    nir_deref_instr *deref = nir_instr_as_deref(instr);
++                    helps |= deref->deref_type == nir_deref_type_array &&
++                             nir_deref_mode_is(deref, nir_var_function_temp) &&
++                             !nir_src_is_const(deref->arr.index) && folds(deref->arr.index.ssa, 8u);
++                }
++            }
++            if (helps) loop->control = nir_loop_control_unroll;""",
++        """void unroll_short_loops_over_local_arrays(nir_shader *nir) {
++    if (!nir || !nir->options ||
++        x1e_short_loop_unroll_disabled_eval(std::getenv("NM_AIR_NO_UNROLL_SHORT_LOOPS"))) {
++        return;
++    }
++    constexpr uint32_t kMaxTrips = 4u;
++    constexpr uint64_t kMaxCost = 8192ULL;
++    nir_foreach_function_impl(impl, nir) {
++        nir_metadata_require(impl, nir_metadata_loop_analysis, nir->options->force_indirect_unrolling,
++                             nir->options->force_indirect_unrolling_sampler);
++        nir_foreach_block(header, impl) {
++            nir_cf_node *parent = header->cf_node.parent;
++            if (!parent || parent->type != nir_cf_node_loop) continue;
++            nir_loop *loop = nir_cf_node_as_loop(parent);
++            const nir_loop_info *info = loop->info;
++            if (nir_loop_first_block(loop) != header || loop->control != nir_loop_control_none || !info ||
++                !info->exact_trip_count_known ||
++                !x1e_short_loop_cost_within_budget(info->instr_cost, info->max_trip_count, kMaxTrips, kMaxCost))
++                continue;
++
++            // Made of constants and of header phis that start at a constant and are updated with constants.
++            struct FoldsChecker {
++                nir_block *header;
++                bool check(nir_def *def, unsigned depth) const {
++                    if (!def) return false;
++                    if (nir_def_is_const(def)) return true;
++                    if (depth == 0u) return false;
++                    nir_instr *instr = nir_def_instr(def);
++                    if (instr->type == nir_instr_type_phi) {
++                        if (instr->block != header) return false;
++                        nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
++                            if (nir_src_is_const(src->src)) continue;
++                            if (!src->src.ssa) return false;
++                            nir_instr *update = nir_def_instr(src->src.ssa);
++                            if (update->type != nir_instr_type_alu) return false;
++                            nir_alu_instr *alu = nir_instr_as_alu(update);
++                            for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
++                                if (alu->src[i].src.ssa != def && !nir_src_is_const(alu->src[i].src)) return false;
++                        }
++                        return true;
++                    }
++                    if (instr->type != nir_instr_type_alu) return false;
++                    nir_alu_instr *alu = nir_instr_as_alu(instr);
++                    for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
++                        if (!check(alu->src[i].src.ssa, depth - 1u)) return false;
++                    return true;
++                }
++            } folds{header};
++            bool helps = false;
++            nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++                if (helps) break;
++                nir_foreach_instr(instr, block) {
++                    if (instr->type != nir_instr_type_deref) continue;
++                    nir_deref_instr *deref = nir_instr_as_deref(instr);
++                    if (deref->deref_type == nir_deref_type_array &&
++                        nir_deref_mode_is(deref, nir_var_function_temp) &&
++                        !nir_src_is_const(deref->arr.index) &&
++                        folds.check(deref->arr.index.ssa, 8u)) {
++                        helps = true;
++                        break;
++                    }
++                }
++            }
++            if (helps) loop->control = nir_loop_control_unroll;""",
++    )
++    return text
+ 
+ 
+ def prepare(source, output):
+diff --git a/tools/stage4-native-metal/prepare-frontend.py b/tools/stage4-native-metal/prepare-frontend.py
+index 6916eae..cd080ac 100644
+--- a/tools/stage4-native-metal/prepare-frontend.py
++++ b/tools/stage4-native-metal/prepare-frontend.py
+@@ -1417,10 +1417,411 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
+     text = upgrade_iosurface_index_and_pr222_203_fixes(text)
+     text = harden_sysmem_policy_and_remove_vfs_polling(text)
+     text = upgrade_dynamic_scanout_ubwc_and_bga(text)
++    text = upgrade_resource_completion_sync(text)
+     # Last, so that nm_x1e_boot_arg_set is defined.
+     text += '\n#include "X1EFreeWakeup.hpp"\n'
+     output.write_text(text)
+ 
++def upgrade_resource_completion_sync(text):
++    """PR #182 (512c5d5): 32-slot inline GPU-use tracker + single-fence Dekker wakeup.
++
++    Replaces the baseline _gpuUsesHeld std::vector + 2*N seq_cst barriers + extra commit lock
++    with inline _gpuUsesInline[32] (overflowing only above 32 unique resources), relaxed fetch_add
++    + single release fence inside the existing commit NMV2_LOCK, and lock-free release outside
++    NMV2_LOCK (while objc_precise_lifetime snapshots keep counters alive) with at most one
++    Dekker seq_cst fence on 1->0 drain.
++    """
++    text = replace_once(
++        text,
++        """// ============================================================================
++// GPU use tracking behind -[MTLResource isComplete] / isWriteComplete / waitUntilComplete
++// ============================================================================
++// Apple's OpenGL layer asks these before it reads, rewrites or recycles a resource from the CPU, so
++// they must stay NO from -commit until the GPU has finished. Each committed command buffer holds one
++// count on every resource it retained and drops it when it completes. Views share the counter of
++// the resource that owns the storage. Reads and writes are not told apart.
++static std::mutex gNMV2GpuUseMutex;
++static std::condition_variable gNMV2GpuUseCond;
++static std::atomic<uint32_t> gNMV2GpuUseWaiters{0u};
++
++static inline std::atomic<uint32_t> *nm_v2_gpu_use_counter(__unsafe_unretained id obj) {
++    static Class const sTexCls = [NMV2Texture class];
++    static Class const sBufCls = [NMV2Buffer class];
++    static Class const sHeapCls = [NMV2Heap class];
++    const Class cls = object_getClass(obj);
++    if (cls == sTexCls) {
++        __unsafe_unretained NMV2Texture *t = (NMV2Texture *)obj;
++        while (t->_parentTexture) t = t->_parentTexture;
++        return t->_parentBuffer ? &t->_parentBuffer->_gpuUses : &t->_gpuUses;
++    }
++    if (cls == sBufCls) return &((NMV2Buffer *)obj)->_gpuUses;
++    if (cls == sHeapCls) return &((NMV2Heap *)obj)->_gpuUses;
++    return nullptr;
++}
++
++static inline bool nm_v2_gpu_use_pending(__unsafe_unretained id obj, __unsafe_unretained NMV2Heap *heap) {
++    std::atomic<uint32_t> *const uses = nm_v2_gpu_use_counter(obj);
++    return (uses && uses->load(std::memory_order_seq_cst) != 0u) ||
++           (heap && heap->_gpuUses.load(std::memory_order_seq_cst) != 0u);
++}
++
++static void nm_v2_gpu_uses_end(std::vector<std::atomic<uint32_t> *> &uses) {
++    bool drained = false;
++    for (std::atomic<uint32_t> *c : uses) {
++        if (c->fetch_sub(1u, std::memory_order_seq_cst) == 1u) drained = true;
++    }
++    uses.clear();
++    if (drained && gNMV2GpuUseWaiters.load(std::memory_order_seq_cst) != 0u) {
++        std::lock_guard<std::mutex> g(gNMV2GpuUseMutex);
++        gNMV2GpuUseCond.notify_all();
++    }
++}
++
++// Waits until no committed command buffer uses the resource. Command buffers complete on the queues
++// checked below, so waiting there could never succeed; those callers rely on the device idle wait.
++static void nm_v2_gpu_use_wait(__unsafe_unretained id obj, __unsafe_unretained NMV2Heap *heap,
++                               __unsafe_unretained NMV2DeviceState *st) {
++    if (!st || !nm_v2_gpu_use_pending(obj, heap)) return;
++    void *const stPtr = (__bridge void *)st;
++    if (dispatch_get_specific(&kNMV2CompletionQueueKey) == stPtr ||
++        dispatch_get_specific(&kNMV2PresentQueueKey) == stPtr ||
++        dispatch_get_specific(&kNMV2SubmitQueueKey) != nullptr ||
++        (st->_rtCompletionExecutor && st->_rtCompletionExecutor->isCurrentThread())) {
++        return;
++    }
++    std::unique_lock<std::mutex> lk(gNMV2GpuUseMutex);
++    gNMV2GpuUseWaiters.fetch_add(1u, std::memory_order_seq_cst);
++    (void)gNMV2GpuUseCond.wait_for(lk, std::chrono::nanoseconds(nm_v2_fence_wait_timeout_ns()),
++                                   [&] { return !nm_v2_gpu_use_pending(obj, heap); });
++    gNMV2GpuUseWaiters.fetch_sub(1u, std::memory_order_seq_cst);
++}""",
++        """// ============================================================================
++// Zero-alloc single-fence GPU use tracking behind isComplete / waitUntilComplete
++// ============================================================================
++// Apple's OpenGL layer asks these before it reads, rewrites or recycles a resource from the CPU, so
++// they must stay NO from -commit until the GPU has finished. Each committed command buffer holds one
++// count on every resource it retained and drops it on completion. Views share the counter of the
++// resource that owns the storage. Up to 32 counters stay inline on NMV2CommandBuffer (zero heap
++// allocation on the hot submit path), committing with relaxed fetch_add + one release fence and
++// releasing outside NMV2_LOCK with release fetch_sub + one Dekker seq_cst fence on 1->0 drain.
++static std::mutex gNMV2GpuUseMutex;
++static std::condition_variable gNMV2GpuUseCond;
++static std::atomic<uint32_t> gNMV2GpuUseWaiters{0u};
++static constexpr uint32_t kNMV2GpuUsesInlineCap = 32u;
++
++static inline std::atomic<uint32_t> *nm_v2_gpu_use_counter(__unsafe_unretained id obj) {
++    if (!obj) return nullptr;
++    static Class const sTexCls = [NMV2Texture class];
++    static Class const sBufCls = [NMV2Buffer class];
++    static Class const sHeapCls = [NMV2Heap class];
++    const Class cls = object_getClass(obj);
++    if (cls == sTexCls) {
++        __unsafe_unretained NMV2Texture *t = (NMV2Texture *)obj;
++        for (unsigned d = 0u; t->_parentTexture && d < 16u; ++d) {
++            t = t->_parentTexture;
++        }
++        return t->_parentBuffer ? &t->_parentBuffer->_gpuUses : &t->_gpuUses;
++    }
++    if (cls == sBufCls) return &((NMV2Buffer *)obj)->_gpuUses;
++    if (cls == sHeapCls) return &((NMV2Heap *)obj)->_gpuUses;
++    return nullptr;
++}
++
++static inline bool nm_v2_gpu_use_pending(__unsafe_unretained id obj,
++                                         __unsafe_unretained NMV2Heap *heap) {
++    std::atomic<uint32_t> *const uses = nm_v2_gpu_use_counter(obj);
++    return (uses && uses->load(std::memory_order_acquire) != 0u) ||
++           (heap && heap->_gpuUses.load(std::memory_order_acquire) != 0u);
++}
++
++static inline void nm_v2_gpu_uses_end(std::atomic<uint32_t> *const *inlineUses,
++                                      uint32_t inlineCount,
++                                      std::vector<std::atomic<uint32_t> *> &overflowUses) {
++    bool drained = false;
++    for (uint32_t i = 0u; i < inlineCount; ++i) {
++        if (inlineUses[i]->fetch_sub(1u, std::memory_order_release) == 1u) drained = true;
++    }
++    for (std::atomic<uint32_t> *c : overflowUses) {
++        if (c->fetch_sub(1u, std::memory_order_release) == 1u) drained = true;
++    }
++    overflowUses.clear();
++    if (drained) {
++        // Dekker pair with nm_v2_gpu_use_wait's seq_cst fence: guarantees zero missed wakeups
++        // with at most one seq_cst fence per command buffer completion.
++        std::atomic_thread_fence(std::memory_order_seq_cst);
++        if (gNMV2GpuUseWaiters.load(std::memory_order_relaxed) != 0u) {
++            std::lock_guard<std::mutex> g(gNMV2GpuUseMutex);
++            gNMV2GpuUseCond.notify_all();
++        }
++    }
++}
++
++// Waits until no committed command buffer uses the resource. Command buffers complete on the queues
++// checked below, so waiting there could never succeed; those callers rely on the device idle wait.
++static void nm_v2_gpu_use_wait(__unsafe_unretained id obj, __unsafe_unretained NMV2Heap *heap,
++                               __unsafe_unretained NMV2DeviceState *st) {
++    if (!st || !nm_v2_gpu_use_pending(obj, heap)) return;
++    void *const stPtr = (__bridge void *)st;
++    if (dispatch_get_specific(&kNMV2CompletionQueueKey) == stPtr ||
++        dispatch_get_specific(&kNMV2PresentQueueKey) == stPtr ||
++        dispatch_get_specific(&kNMV2SubmitQueueKey) != nullptr ||
++        (st->_rtCompletionExecutor && st->_rtCompletionExecutor->isCurrentThread())) {
++        return;
++    }
++    std::unique_lock<std::mutex> lk(gNMV2GpuUseMutex);
++    gNMV2GpuUseWaiters.fetch_add(1u, std::memory_order_relaxed);
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    (void)gNMV2GpuUseCond.wait_for(lk, std::chrono::nanoseconds(nm_v2_fence_wait_timeout_ns()),
++                                   [&] { return !nm_v2_gpu_use_pending(obj, heap); });
++    gNMV2GpuUseWaiters.fetch_sub(1u, std::memory_order_relaxed);
++}""",
++    )
++    text = replace_once(
++        text,
++        "    std::vector<std::atomic<uint32_t> *> _gpuUsesHeld; // counters owned by objects in _retainedObjects\n    BOOL _gpuUsesBegun;",
++        "    std::atomic<uint32_t> *_gpuUsesInline[kNMV2GpuUsesInlineCap];\n    uint32_t _gpuUsesInlineCount;\n    std::vector<std::atomic<uint32_t> *> _gpuUsesOverflow;\n    BOOL _gpuUsesBegun;",
++    )
++    text = replace_once(text, "- (void)_beginGpuUses;\n", "")
++    text = replace_once(
++        text,
++        "static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *cb,",
++        """static inline void nm_v2_cb_note_gpu_use_obj(__unsafe_unretained NMV2CommandBuffer *cb,
++                                             __unsafe_unretained id obj) {
++    if (!cb || !obj || cb->_gpuUsesBegun) return;
++    std::atomic<uint32_t> *const c = nm_v2_gpu_use_counter(obj);
++    if (!c) return;
++    if (__builtin_expect(cb->_gpuUsesInlineCount < kNMV2GpuUsesInlineCap, 1)) {
++        cb->_gpuUsesInline[cb->_gpuUsesInlineCount++] = c;
++    } else {
++        cb->_gpuUsesOverflow.push_back(c);
++    }
++}
++
++static inline void nm_v2_cb_begin_gpu_uses_locked(__unsafe_unretained NMV2CommandBuffer *cb) {
++    if (!cb || cb->_gpuUsesBegun || cb->_completing || cb->_finished) return;
++    cb->_gpuUsesBegun = YES;
++    const uint32_t inlineN = cb->_gpuUsesInlineCount;
++    if (__builtin_expect(inlineN == 0u && cb->_gpuUsesOverflow.empty(), 1)) return;
++    for (uint32_t i = 0u; i < inlineN; ++i) {
++        cb->_gpuUsesInline[i]->fetch_add(1u, std::memory_order_relaxed);
++    }
++    for (std::atomic<uint32_t> *c : cb->_gpuUsesOverflow) {
++        c->fetch_add(1u, std::memory_order_relaxed);
++    }
++    std::atomic_thread_fence(std::memory_order_release);
++}
++
++static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *cb,""",
++    )
++    text = replace_once(
++        text,
++        "            cb->_x1eHasMultiPlane = YES;\n    }",
++        "            cb->_x1eHasMultiPlane = YES;\n    }\n    nm_v2_cb_note_gpu_use_obj(cb, obj);",
++    )
++    text = replace_once(
++        text,
++        """                [cmdBuf->_curBatchDeferredUboCopies addObject:dc];
++                [cmdBuf->_retainedObjects addObject:deferredStage];
++                [cmdBuf->_retainedObjects addObject:buf];""",
++        """                [cmdBuf->_curBatchDeferredUboCopies addObject:dc];
++                [cmdBuf->_retainedObjects addObject:deferredStage];
++                [cmdBuf->_retainedObjects addObject:buf];
++                nm_v2_cb_note_gpu_use_obj(cmdBuf, buf);""",
++    )
++    text = replace_once(
++        text,
++        """        [cmdBuf->_commitTimeUboCopies addObject:commitCopy];
++        [cmdBuf->_retainedObjects addObject:buf];""",
++        """        [cmdBuf->_commitTimeUboCopies addObject:commitCopy];
++        [cmdBuf->_retainedObjects addObject:buf];
++        nm_v2_cb_note_gpu_use_obj(cmdBuf, buf);""",
++    )
++    text = replace_once(text, "    [cb _beginGpuUses];\n", "")
++    text = replace_once(
++        text,
++        """            if (cb->_status < MTLCommandBufferStatusCommitted) {
++                cb->_status = MTLCommandBufferStatusCommitted;
++            }
++            cb->_waitFlagAtCommit = cb->_hasEventWaits;""",
++        """            if (cb->_status < MTLCommandBufferStatusCommitted) {
++                cb->_status = MTLCommandBufferStatusCommitted;
++            }
++            nm_v2_cb_begin_gpu_uses_locked(cb);
++            cb->_waitFlagAtCommit = cb->_hasEventWaits;""",
++    )
++    text = replace_once(
++        text,
++        """// Runs inside -commit, before the command buffer can be submitted, so that a caller which asks
++// -isComplete right after -commit already sees the use.
++- (void)_beginGpuUses {
++    NMV2_LOCK(self) {
++        if (_gpuUsesBegun || _completing || _finished) return;
++        _gpuUsesBegun = YES;
++        _gpuUsesHeld.reserve(_retainedObjects.count);
++        for (__unsafe_unretained id obj in _retainedObjects) {
++            if (std::atomic<uint32_t> *c = nm_v2_gpu_use_counter(obj)) {
++                c->fetch_add(1u, std::memory_order_seq_cst);
++                _gpuUsesHeld.push_back(c);
++            }
++        }
++    }
++}
++""",
++        "",
++    )
++    text = replace_once(
++        text,
++        """    NMV2_LOCK(self) {
++        [_retainedObjects addObject:allocs];
++    }""",
++        """    NMV2_LOCK(self) {
++        [_retainedObjects addObject:allocs];
++        for (id a in allocs) {
++            nm_v2_cb_note_gpu_use_obj(self, a);
++        }
++    }""",
++    )
++    text = replace_once(
++        text,
++        """        [_retainedObjects addObject:nmTex];
++        _hasGpuCommands = YES;""",
++        """        nm_v2_cb_retain_fast(self, nmTex);
++        _hasGpuCommands = YES;""",
++    )
++    text = replace_once(
++        text,
++        """    __attribute__((objc_precise_lifetime)) NSArray *toQuarantine = nil;
++    NMV2_LOCK(self) {""",
++        """    __attribute__((objc_precise_lifetime)) NSArray *toQuarantine = nil;
++    std::atomic<uint32_t> *inlineUsesCopy[kNMV2GpuUsesInlineCap];
++    uint32_t inlineUsesCount = 0u;
++    std::vector<std::atomic<uint32_t> *> overflowUsesCopy;
++    NMV2_LOCK(self) {""",
++    )
++    text = replace_once(
++        text,
++        "        nm_v2_gpu_uses_end(_gpuUsesHeld); // while _retainedObjects still keeps the counters alive",
++        """        if (_gpuUsesBegun) {
++            inlineUsesCount = _gpuUsesInlineCount;
++            if (inlineUsesCount > 0u) {
++                std::memcpy(inlineUsesCopy, _gpuUsesInline,
++                            inlineUsesCount * sizeof(inlineUsesCopy[0]));
++                _gpuUsesInlineCount = 0u;
++            }
++            overflowUsesCopy.swap(_gpuUsesOverflow);
++        } else {
++            _gpuUsesInlineCount = 0u;
++            _gpuUsesOverflow.clear();
++        }""",
++    )
++    text = replace_once(
++        text,
++        """        [_retainedObjects removeAllObjects];
++        memset(_retainedRecent, 0, sizeof(_retainedRecent));
++    }
++    if (toQuarantine.count > 0 && recycleSt) {""",
++        """        [_retainedObjects removeAllObjects];
++        memset(_retainedRecent, 0, sizeof(_retainedRecent));
++    }
++    if (inlineUsesCount > 0u || !overflowUsesCopy.empty()) {
++        nm_v2_gpu_uses_end(inlineUsesCopy, inlineUsesCount, overflowUsesCopy);
++    }
++    if (toQuarantine.count > 0 && recycleSt) {""",
++    )
++    text = replace_once(text, "    [self _beginGpuUses];\n", "")
++    text = replace_once(
++        text,
++        """            _committedFlag = YES;
++            shouldRun = YES;
++        }
++    }
++    if (shouldRun) {""",
++        """            _committedFlag = YES;
++            shouldRun = YES;
++        }
++        nm_v2_cb_begin_gpu_uses_locked(self);
++    }
++    if (shouldRun) {""",
++    )
++    text = replace_once(
++        text,
++        "    nm_v2_gpu_uses_end(_gpuUsesHeld);",
++        """    if (_gpuUsesBegun && (_gpuUsesInlineCount > 0u || !_gpuUsesOverflow.empty())) {
++        nm_v2_gpu_uses_end(_gpuUsesInline, _gpuUsesInlineCount, _gpuUsesOverflow);
++        _gpuUsesInlineCount = 0u;
++    }""",
++    )
++    # Route direct _cmdBuf->_retainedObjects adds through nm_v2_cb_retain_fast / nm_v2_cb_note_gpu_use_obj.
++    for old_s, new_s in (
++        (
++            "    [_cmdBuf->_retainedObjects addObject:b];\n    const int32_t frc = nm_v2_batch_blit_fill_buffer(",
++            "    nm_v2_cb_retain_fast(_cmdBuf, b);\n    const int32_t frc = nm_v2_batch_blit_fill_buffer(",
++        ),
++        (
++            "    [_cmdBuf->_retainedObjects addObject:b];\n\n    // Exact 4-byte aligned range:",
++            "    nm_v2_cb_retain_fast(_cmdBuf, b);\n\n    // Exact 4-byte aligned range:",
++        ),
++        (
++            "    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];\n    const int32_t crc = nm_v2_batch_blit_copy_buffer(",
++            "    nm_v2_cb_retain_fast(_cmdBuf, s);\n    nm_v2_cb_retain_fast(_cmdBuf, d);\n    const int32_t crc = nm_v2_batch_blit_copy_buffer(",
++        ),
++        (
++            "    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];\n    [_cmdBuf->_retainedObjects addObject:stage];\n    int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(",
++            "    nm_v2_cb_retain_fast(_cmdBuf, s);\n    nm_v2_cb_retain_fast(_cmdBuf, d);\n    [_cmdBuf->_retainedObjects addObject:stage];\n    int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(",
++        ),
++        (
++            "            [_cmdBuf->_retainedObjects addObject:s];\n            [_cmdBuf->_retainedObjects addObject:d];\n            const int32_t crc = nm_v2_batch_blit_copy_buffer(",
++            "            nm_v2_cb_retain_fast(_cmdBuf, s);\n            nm_v2_cb_retain_fast(_cmdBuf, d);\n            const int32_t crc = nm_v2_batch_blit_copy_buffer(",
++        ),
++        (
++            "        [_cmdBuf->_retainedObjects addObject:s];\n        [_cmdBuf->_retainedObjects addObject:d];\n        const int32_t crc = nm_v2_batch_blit_copy_texture(",
++            "        nm_v2_cb_retain_fast(_cmdBuf, s);\n        nm_v2_cb_retain_fast(_cmdBuf, d);\n        const int32_t crc = nm_v2_batch_blit_copy_texture(",
++        ),
++        (
++            "        [_cmdBuf->_retainedObjects addObject:s];\n        [_cmdBuf->_retainedObjects addObject:d];\n        [_cmdBuf->_retainedObjects addObject:stage];\n        const int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(",
++            "        nm_v2_cb_retain_fast(_cmdBuf, s);\n        nm_v2_cb_retain_fast(_cmdBuf, d);\n        [_cmdBuf->_retainedObjects addObject:stage];\n        const int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(",
++        ),
++        (
++            "                [_cmdBuf->_retainedObjects addObject:s];\n                [_cmdBuf->_retainedObjects addObject:d];\n                [_cmdBuf->_retainedObjects addObject:stage];\n                const int32_t rc1 = nm_v2_batch_blit_copy_texture_to_buffer(",
++            "                nm_v2_cb_retain_fast(_cmdBuf, s);\n                nm_v2_cb_retain_fast(_cmdBuf, d);\n                [_cmdBuf->_retainedObjects addObject:stage];\n                const int32_t rc1 = nm_v2_batch_blit_copy_texture_to_buffer(",
++        ),
++        (
++            "    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];\n    NMV2PhysRange sPr{}, dPr{};",
++            "    nm_v2_cb_retain_fast(_cmdBuf, s);\n    nm_v2_cb_retain_fast(_cmdBuf, d);\n    NMV2PhysRange sPr{}, dPr{};",
++        ),
++        (
++            "    const uint64_t texSliceStride = [d _sliceStrideForMipLevel:destinationLevel pitch:texPitch height:lh];\n    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];",
++            "    const uint64_t texSliceStride = [d _sliceStrideForMipLevel:destinationLevel pitch:texPitch height:lh];\n    nm_v2_cb_note_gpu_use_obj(_cmdBuf, s);\n    nm_v2_cb_note_gpu_use_obj(_cmdBuf, d);\n    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];",
++        ),
++        (
++            "    const uint64_t texSliceStride = [s _sliceStrideForMipLevel:sourceLevel pitch:texPitch height:lh];\n    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];",
++            "    const uint64_t texSliceStride = [s _sliceStrideForMipLevel:sourceLevel pitch:texPitch height:lh];\n    nm_v2_cb_note_gpu_use_obj(_cmdBuf, s);\n    nm_v2_cb_note_gpu_use_obj(_cmdBuf, d);\n    [_cmdBuf->_retainedObjects addObject:s];\n    [_cmdBuf->_retainedObjects addObject:d];",
++        ),
++        (
++            "    [_cmdBuf->_retainedObjects addObject:tex];\n    const int32_t rc = nm_v2_batch_blit_generate_mipmaps(",
++            "    nm_v2_cb_retain_fast(_cmdBuf, tex);\n    const int32_t rc = nm_v2_batch_blit_generate_mipmaps(",
++        ),
++        (
++            "    [_cmdBuf->_retainedObjects addObject:resource];\n\n    if (didSplit) {",
++            "    nm_v2_cb_retain_fast(_cmdBuf, resource);\n\n    if (didSplit) {",
++        ),
++        (
++            "        [_cmdBuf->_retainedObjects addObject:h];\n    }\n}\n- (void)useHeaps:(const id<MTLHeap> __nonnull [__nonnull])heaps count:(NSUInteger)count {",
++            "        nm_v2_cb_retain_fast(_cmdBuf, h);\n    }\n}\n- (void)useHeaps:(const id<MTLHeap> __nonnull [__nonnull])heaps count:(NSUInteger)count {",
++        ),
++        (
++            "            [self _recordError:rc message:@\"render useHeap failed\"];\n            return;\n        }\n        [_cmdBuf->_retainedObjects addObject:h];",
++            "            [self _recordError:rc message:@\"render useHeap failed\"];\n            return;\n        }\n        nm_v2_cb_retain_fast(_cmdBuf, h);",
++        ),
++        (
++            "                    [_cmdBuf->_retainedObjects addObject:c.src];\n                    [_cmdBuf->_retainedObjects addObject:c.dst];",
++            "                    nm_v2_cb_retain_fast(_cmdBuf, c.src);\n                    nm_v2_cb_retain_fast(_cmdBuf, c.dst);",
++        ),
++    ):
++        text = replace_once(text, old_s, new_s)
++    return text
++
++
+ def sandbox_cache_and_ro_pcm(text):
+     """Enable sandbox-safe Metal pack shader cache, persistent 16 MiB worker, and shared RO-PCM."""
+     text = replace_once(
+diff --git a/tools/stage4-native-metal/prepare-pm4-sources.py b/tools/stage4-native-metal/prepare-pm4-sources.py
+index d693e48..ab7b9a5 100644
+--- a/tools/stage4-native-metal/prepare-pm4-sources.py
++++ b/tools/stage4-native-metal/prepare-pm4-sources.py
+@@ -705,6 +705,333 @@ bool pre_vsc_fb_guard_disabled() {
+     }
+     st = writer.finish(out);""",
+     )
++    # PR #183 (512c5d5): harden emit_linear_rows_a2d (VA disjoint check, 16384-row vertical strips,
++    # uint64_t row counts) and LRZ invalidation (exact per-format span + all 5 blit write paths).
++    text = replace_once(
++        text,
++        """// Copies `rows` rows of `row_bytes` bytes between two linear, 4-byte aligned layouts with the 2D engine, as raw 32-bit
++// texels. The engine wants 64-byte aligned bases and pitches. A base can always be rounded down and the rest expressed
++// as an x offset; a pitch cannot, but k pitches add up to a multiple of 64 bytes for some k <= 16, so rows y, y + k,
++// y + 2k, ... form an aligned surface of their own and k interleaved blits cover the rectangle.
++template <typename AttachRefs>
++static NmEmitStatus emit_linear_rows_a2d(IbWriter &writer, uint64_t src, uint32_t src_pitch, uint64_t dst,
++                                         uint32_t dst_pitch, uint64_t row_bytes, uint32_t rows,
++                                         uint32_t bo_refs, uint32_t relocs, AttachRefs attach_refs) {
++    constexpr uint32_t kMaxPitch = 0x1FFFC0u;      // TPL1_A2D_SRC_TEXTURE_PITCH: 21 bits
++    constexpr uint64_t kStripBytes = 32768u;       // 8192 texels; the 2D engine's x is 14 bits. A multiple of 64.
++    enum a3xx_color_swap swap{};
++    enum a6xx_2d_ifmt ifmt{};
++    bool srgb = false;
++    const enum a6xx_format fmt = map_copy_pixel_format(NM_FMT_R32_UINT, swap, ifmt, srgb);
++    const auto phase = [](uint32_t pitch) { return pitch & 63u ? 64u / (pitch & (0u - pitch)) : 1u; };
++    uint32_t groups = std::max(phase(src_pitch), phase(dst_pitch));
++    const bool single = static_cast<uint64_t>(groups) * std::max(src_pitch, dst_pitch) > kMaxPitch;
++    if (single || groups > rows) groups = rows;    // One row per blit: its pitch is never applied.
++    const bool one_row = groups == rows;
++    const uint32_t src_step = one_row ? kStripBytes + 64u : src_pitch * groups;
++    const uint32_t dst_step = one_row ? kStripBytes + 64u : dst_pitch * groups;""",
++        """static inline bool x1e_blit_va_disjoint(uint64_t a, uint64_t asz, uint64_t b, uint64_t bsz) {
++    if (asz == 0ULL || bsz == 0ULL) return true;
++    if (a > UINT64_MAX - asz || b > UINT64_MAX - bsz) return false;
++    return (a + asz <= b) || (b + bsz <= a);
++}
++
++// Copies `rows` rows of `row_bytes` bytes between two non-overlapping linear, 4-byte aligned layouts with the 2D
++// engine, as raw 32-bit texels. The engine wants 64-byte aligned bases and pitches. A base can always be rounded
++// down and the rest expressed as an x offset; a pitch cannot, but k pitches add up to a multiple of 64 bytes for
++// some k <= 16, so rows y, y + k, y + 2k, ... form an aligned surface of their own and k interleaved blits cover
++// the rectangle. Vertical strips cap each blit height at 16384 so GRAS_A2D_DEST_BR.y never overflows 14 bits.
++template <typename AttachRefs>
++static NmEmitStatus emit_linear_rows_a2d(IbWriter &writer, uint64_t src, uint32_t src_pitch, uint64_t dst,
++                                         uint32_t dst_pitch, uint64_t row_bytes, uint32_t rows,
++                                         uint32_t bo_refs, uint32_t relocs, AttachRefs attach_refs) {
++    constexpr uint32_t kMaxPitch = 0x1FFFC0u;      // TPL1_A2D_SRC_TEXTURE_PITCH: 21 bits
++    constexpr uint64_t kStripBytes = 32768u;       // 8192 texels; the 2D engine's x is 14 bits. A multiple of 64.
++    constexpr uint32_t kMaxStripRows = 16384u;     // The 2D engine's y is 14 bits (GRAS_A2D_DEST_BR.y <= 16383).
++    enum a3xx_color_swap swap{};
++    enum a6xx_2d_ifmt ifmt{};
++    bool srgb = false;
++    const enum a6xx_format fmt = map_copy_pixel_format(NM_FMT_R32_UINT, swap, ifmt, srgb);
++    const auto phase = [](uint32_t pitch) { return pitch & 63u ? 64u / (pitch & (0u - pitch)) : 1u; };
++    uint32_t groups = std::max(phase(src_pitch), phase(dst_pitch));
++    const bool single = static_cast<uint64_t>(groups) * std::max(src_pitch, dst_pitch) > kMaxPitch;
++    if (single || groups > rows) groups = rows;    // One row per blit: its pitch is never applied.
++    const bool one_row = (groups == rows);
++    const uint32_t src_step = one_row ? static_cast<uint32_t>(kStripBytes + 64u) : src_pitch * groups;
++    const uint32_t dst_step = one_row ? static_cast<uint32_t>(kStripBytes + 64u) : dst_pitch * groups;""",
++    )
++    text = replace_once(
++        text,
++        """    bool ready = false;
++    for (uint32_t g = 0; g < groups; ++g) {
++        const uint32_t height = (rows - g + groups - 1u) / groups;
++        for (uint64_t at = 0; at < row_bytes; at += kStripBytes) {
++            const uint32_t width = static_cast<uint32_t>(std::min(kStripBytes, row_bytes - at) / 4u);
++            const uint64_t from = src + static_cast<uint64_t>(g) * src_pitch + at;
++            const uint64_t to = dst + static_cast<uint64_t>(g) * dst_pitch + at;
++            const uint64_t from_base = from & ~63ULL, to_base = to & ~63ULL;
++            const uint32_t sx = static_cast<uint32_t>(from - from_base) / 4u;
++            const uint32_t dx = static_cast<uint32_t>(to - to_base) / 4u;
++            const uint32_t seg = writer.segment_count();
++            NmEmitStatus st = writer.ensure_budget(72, bo_refs, relocs, NM_IB_SEG_CONTAINS_BLIT);
++            if (st != NM_EMIT_OK) return st;
++            if (!ready || writer.segment_count() != seg) {
++                st = state();
++                if (st != NM_EMIT_OK) return st;
++                ready = true;
++            }
++            const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
++                A7XX, .color_format = fmt, .tile_mode = TILE6_LINEAR, .color_swap = swap, .flags = false,
++                .srgb = false, .samples = MSAA_ONE, .unk20 = true, .unk22 = true, );
++            const uint32_t src_regs[5] = {
++                static_cast<uint32_t>(src_info.value),
++                static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = sx + width, .height = height).value),
++                static_cast<uint32_t>(from_base & 0xFFFFFFFFu), static_cast<uint32_t>(from_base >> 32u),
++                static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = src_step).value),
++            };
++            st = writer.emit_pkt4(src_info.reg, src_regs, 5);
++            if (st != NM_EMIT_OK) return st;
++            const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
++                .color_format = fmt, .tile_mode = TILE6_LINEAR, .color_swap = swap, .flags = false,
++                .srgb = false, .samples = MSAA_ONE, );
++            const uint32_t dst_regs[4] = {
++                static_cast<uint32_t>(dst_info.value),
++                static_cast<uint32_t>(to_base & 0xFFFFFFFFu), static_cast<uint32_t>(to_base >> 32u),
++                static_cast<uint32_t>(A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_step).value),
++            };
++            st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
++            if (st != NM_EMIT_OK) return st;
++            const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = dx, .y = 0);
++            const auto br = GRAS_A2D_DEST_BR(A7XX, .x = dx + width - 1u, .y = height - 1u);
++            const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
++            st = writer.emit_pkt4(tl.reg, rect, 2);
++            if (st != NM_EMIT_OK) return st;
++            const auto x0 = GRAS_A2D_SRC_XMIN(A7XX, .gras_a2d_src_xmin = static_cast<int32_t>(sx));
++            const auto x1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(sx + width - 1u));
++            const auto y0 = GRAS_A2D_SRC_YMIN(A7XX, .gras_a2d_src_ymin = 0);
++            const auto y1 = GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = static_cast<int32_t>(height - 1u));
++            const uint32_t window[4] = {static_cast<uint32_t>(x0.value), static_cast<uint32_t>(x1.value),
++                                        static_cast<uint32_t>(y0.value), static_cast<uint32_t>(y1.value)};
++            st = writer.emit_pkt4(x0.reg, window, 4);
++            if (st != NM_EMIT_OK) return st;
++            const auto sc_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = dx, .y = 0);
++            const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = dx + width - 1u, .y = height - 1u);
++            const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
++            st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
++            if (st != NM_EMIT_OK) return st;
++            const uint32_t blit = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
++            st = writer.emit_pkt7(CP_BLIT, &blit, 1);
++            if (st != NM_EMIT_OK) return st;
++        }
++    }""",
++        """    bool ready = false;
++    for (uint32_t g = 0; g < groups; ++g) {
++        const uint32_t total_height = static_cast<uint32_t>(
++            (static_cast<uint64_t>(rows - g) + static_cast<uint64_t>(groups) - 1ULL) /
++            static_cast<uint64_t>(groups));
++        for (uint32_t y_strip = 0; y_strip < total_height; y_strip += kMaxStripRows) {
++            const uint32_t height = std::min(kMaxStripRows, total_height - y_strip);
++            const uint64_t row_idx = static_cast<uint64_t>(g) + static_cast<uint64_t>(y_strip) * groups;
++            for (uint64_t at = 0; at < row_bytes; at += kStripBytes) {
++                const uint32_t width = static_cast<uint32_t>(std::min(kStripBytes, row_bytes - at) / 4u);
++                const uint64_t from = src + row_idx * src_pitch + at;
++                const uint64_t to = dst + row_idx * dst_pitch + at;
++                const uint64_t from_base = from & ~63ULL, to_base = to & ~63ULL;
++                const uint32_t sx = static_cast<uint32_t>(from - from_base) / 4u;
++                const uint32_t dx = static_cast<uint32_t>(to - to_base) / 4u;
++                const uint32_t seg = writer.segment_count();
++                NmEmitStatus st = writer.ensure_budget(72, bo_refs, relocs, NM_IB_SEG_CONTAINS_BLIT);
++                if (st != NM_EMIT_OK) return st;
++                if (!ready || writer.segment_count() != seg) {
++                    st = state();
++                    if (st != NM_EMIT_OK) return st;
++                    ready = true;
++                }
++                const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
++                    A7XX, .color_format = fmt, .tile_mode = TILE6_LINEAR, .color_swap = swap, .flags = false,
++                    .srgb = false, .samples = MSAA_ONE, .unk20 = true, .unk22 = true, );
++                const uint32_t src_regs[5] = {
++                    static_cast<uint32_t>(src_info.value),
++                    static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = sx + width, .height = height).value),
++                    static_cast<uint32_t>(from_base & 0xFFFFFFFFu), static_cast<uint32_t>(from_base >> 32u),
++                    static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = src_step).value),
++                };
++                st = writer.emit_pkt4(src_info.reg, src_regs, 5);
++                if (st != NM_EMIT_OK) return st;
++                const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
++                    .color_format = fmt, .tile_mode = TILE6_LINEAR, .color_swap = swap, .flags = false,
++                    .srgb = false, .samples = MSAA_ONE, );
++                const uint32_t dst_regs[4] = {
++                    static_cast<uint32_t>(dst_info.value),
++                    static_cast<uint32_t>(to_base & 0xFFFFFFFFu), static_cast<uint32_t>(to_base >> 32u),
++                    static_cast<uint32_t>(A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_step).value),
++                };
++                st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
++                if (st != NM_EMIT_OK) return st;
++                const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = dx, .y = 0);
++                const auto br = GRAS_A2D_DEST_BR(A7XX, .x = dx + width - 1u, .y = height - 1u);
++                const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
++                st = writer.emit_pkt4(tl.reg, rect, 2);
++                if (st != NM_EMIT_OK) return st;
++                const auto x0 = GRAS_A2D_SRC_XMIN(A7XX, .gras_a2d_src_xmin = static_cast<int32_t>(sx));
++                const auto x1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(sx + width - 1u));
++                const auto y0 = GRAS_A2D_SRC_YMIN(A7XX, .gras_a2d_src_ymin = 0);
++                const auto y1 = GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = static_cast<int32_t>(height - 1u));
++                const uint32_t window[4] = {static_cast<uint32_t>(x0.value), static_cast<uint32_t>(x1.value),
++                                            static_cast<uint32_t>(y0.value), static_cast<uint32_t>(y1.value)};
++                st = writer.emit_pkt4(x0.reg, window, 4);
++                if (st != NM_EMIT_OK) return st;
++                const auto sc_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = dx, .y = 0);
++                const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = dx + width - 1u, .y = height - 1u);
++                const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
++                st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
++                if (st != NM_EMIT_OK) return st;
++                const uint32_t blit = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
++                st = writer.emit_pkt7(CP_BLIT, &blit, 1);
++                if (st != NM_EMIT_OK) return st;
++            }
++        }
++    }""",
++    )
++    text = replace_once(
++        text,
++        """                    // One CP_MEM_TO_MEM per 8 bytes keeps the CP busy, and the ring unpreemptable, for 700 ms on a
++                    // 2808x1580 BGRA8 upload (11232 bytes per row). Only tiny copies are cheaper on the CP.
++                    if (row_bytes * eff_copy_h > 512ULL) {
++                        const uint64_t tex0 = cp.tex_va +
++                            static_cast<uint64_t>(eff_origin_y) * cp.tex_bytes_per_row + x_off_bytes;
++                        st = emit_linear_rows_a2d(
++                            writer, b2t ? cp.buf_va : tex0, b2t ? cp.buf_bytes_per_row : cp.tex_bytes_per_row,
++                            b2t ? tex0 : cp.buf_va, b2t ? cp.tex_bytes_per_row : cp.buf_bytes_per_row,
++                            row_bytes, eff_copy_h, n_bos + 2, n_relocs, attach_cmd_refs);
++                        if (st != NM_EMIT_OK) return st;
++                        break;
++                    }""",
++        """                    // One CP_MEM_TO_MEM per 8 bytes keeps the CP busy, and the ring unpreemptable, for 700 ms on a
++                    // 2808x1580 BGRA8 upload (11232 bytes per row). Route >512B non-overlapping copies to interleaved
++                    // A2D (up to 16 groups + 16384-row vertical strips); overlapping or <=512B stay on CP_MEM_TO_MEM.
++                    const uint64_t tex0 = cp.tex_va +
++                        static_cast<uint64_t>(eff_origin_y) * cp.tex_bytes_per_row + x_off_bytes;
++                    const uint64_t a2d_src = b2t ? cp.buf_va : tex0;
++                    const uint64_t a2d_dst = b2t ? tex0 : cp.buf_va;
++                    const uint32_t a2d_src_pitch = b2t ? cp.buf_bytes_per_row : cp.tex_bytes_per_row;
++                    const uint32_t a2d_dst_pitch = b2t ? cp.tex_bytes_per_row : cp.buf_bytes_per_row;
++                    const uint64_t a2d_src_span = (eff_copy_h > 1u)
++                        ? (static_cast<uint64_t>(eff_copy_h - 1u) * a2d_src_pitch + row_bytes)
++                        : row_bytes;
++                    const uint64_t a2d_dst_span = (eff_copy_h > 1u)
++                        ? (static_cast<uint64_t>(eff_copy_h - 1u) * a2d_dst_pitch + row_bytes)
++                        : row_bytes;
++                    if (eff_copy_h > 0u &&
++                        row_bytes <= UINT64_MAX / eff_copy_h &&
++                        row_bytes * eff_copy_h > 512ULL &&
++                        x1e_blit_va_disjoint(a2d_src, a2d_src_span, a2d_dst, a2d_dst_span)) {
++                        st = emit_linear_rows_a2d(
++                            writer, a2d_src, a2d_src_pitch, a2d_dst, a2d_dst_pitch,
++                            row_bytes, eff_copy_h, n_bos + 2, n_relocs, attach_cmd_refs);
++                        if (st != NM_EMIT_OK) return st;
++                        break;
++                    }""",
++    )
++    text = replace_once(
++        text,
++        """    // A write that bypasses the depth test makes the coarse depth kept for that surface stale.
++    auto invalidate_lrz_write = [&](uint64_t va, uint64_t bytes) {
++        if (!limits.lrz_tracker || va == 0ULL) return;
++        for (auto &slot : limits.lrz_tracker->slots) {
++            const uint64_t span = ((slot.width + 63ULL) & ~63ULL) * ((slot.height + 63ULL) & ~63ULL) * 8ULL;
++            if (slot.valid && va < slot.depth_va + span && slot.depth_va < va + std::max<uint64_t>(bytes, 1ULL)) slot.valid = 0u;
++        }
++    };""",
++        """    // Precise per-format depth-plane span so LRZ invalidation never clobbers neighboring MTLHeap surfaces.
++    auto lrz_slot_span_bytes = [](const NmPm4LrzSlot &slot) -> uint64_t {
++        const uint16_t fmt = static_cast<uint16_t>(slot.pixel_format);
++        const uint16_t depth_fmt =
++            (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8)
++                ? static_cast<uint16_t>(NM_FMT_DEPTH32_FLOAT)
++                : fmt;
++        NmA740Tiled63Layout tl{};
++        if (nm_a740_compute_tiled63_layout(slot.width, slot.height, depth_fmt, 1u, 1u, &tl) == NM_EMIT_OK &&
++            tl.layer_size > 0u) {
++            return static_cast<uint64_t>(tl.layer_size);
++        }
++        uint64_t bpp = 4ULL;
++        if (fmt == NM_FMT_DEPTH16_UNORM) {
++            bpp = 2ULL;
++        } else if (fmt == NM_FMT_STENCIL8) {
++            bpp = 1ULL;
++        } else if (const uint32_t p = pixel_format_bpp(fmt); p > 0u) {
++            bpp = static_cast<uint64_t>(p);
++        }
++        const uint64_t w_al = (static_cast<uint64_t>(slot.width) + 63ULL) & ~63ULL;
++        const uint64_t h_al = (static_cast<uint64_t>(slot.height) + 15ULL) & ~15ULL;
++        return std::max<uint64_t>(w_al * h_al * bpp, 4096ULL);
++    };
++    // A write that bypasses the depth test makes the coarse depth kept for that surface stale.
++    auto invalidate_lrz_write = [&](uint64_t va, uint64_t bytes) {
++        if (!limits.lrz_tracker || va == 0ULL) return;
++        const uint64_t write_len = std::max<uint64_t>(bytes, 1ULL);
++        const uint64_t write_end = (UINT64_MAX - va < write_len) ? UINT64_MAX : (va + write_len);
++        for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
++            auto &slot = limits.lrz_tracker->slots[si];
++            if (!slot.valid) continue;
++            const uint64_t span = lrz_slot_span_bytes(slot);
++            const uint64_t slot_end = (UINT64_MAX - slot.depth_va < span) ? UINT64_MAX : (slot.depth_va + span);
++            if (va < slot_end && slot.depth_va < write_end) {
++                slot.valid = 0u;
++            }
++        }
++    };""",
++    )
++    text = replace_once(
++        text,
++        """                if (dst_va == 0 || (dst_va & 3u) != 0 || (size_bytes & 3u) != 0 || size_bytes == 0) {
++                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                }
++                auto emit_mem_write_span = [&](uint64_t span_va, uint64_t span_bytes) -> NmEmitStatus {""",
++        """                if (dst_va == 0 || (dst_va & 3u) != 0 || (size_bytes & 3u) != 0 || size_bytes == 0) {
++                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                }
++                invalidate_lrz_write(dst_va, size_bytes);
++                auto emit_mem_write_span = [&](uint64_t span_va, uint64_t span_bytes) -> NmEmitStatus {""",
++    )
++    text = replace_once(
++        text,
++        """                const uint64_t src_va = cmd.inline_args[0];
++                const uint64_t dst_va = cmd.inline_args[1];
++                const uint64_t size_bytes = cmd.inline_args[2];
++                if (src_va == 0 || dst_va == 0 || (src_va & 3u) != 0 ||""",
++        """                const uint64_t src_va = cmd.inline_args[0];
++                const uint64_t dst_va = cmd.inline_args[1];
++                const uint64_t size_bytes = cmd.inline_args[2];
++                invalidate_lrz_write(dst_va, size_bytes);
++                if (src_va == 0 || dst_va == 0 || (src_va & 3u) != 0 ||""",
++    )
++    text = replace_once(
++        text,
++        """                const uint64_t dst_pixel_va = ubwc_flags ? (dst_va + dst_ubwc.pixel_offset) : dst_va;
++
++                st = writer.ensure_budget(60, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_BLIT);""",
++        """                const uint64_t dst_pixel_va = ubwc_flags ? (dst_va + dst_ubwc.pixel_offset) : dst_va;
++                invalidate_lrz_write(
++                    dst_va,
++                    std::max<uint64_t>(ubwc_flags ? dst_ubwc.total_bo_bytes : 0ULL,
++                                       static_cast<uint64_t>(stride) * height));
++
++                st = writer.ensure_budget(60, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_BLIT);""",
++    )
++    text = replace_once(
++        text,
++        """                const bool b2t = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
++                if (b2t) invalidate_lrz_write(cp.tex_va, static_cast<uint64_t>(cp.tex_bytes_per_row) * cp.tex_height);""",
++        """                const bool b2t = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
++                if (b2t) {
++                    invalidate_lrz_write(
++                        cp.tex_va,
++                        std::max<uint64_t>(cp.tex_size_bytes,
++                                           static_cast<uint64_t>(cp.tex_bytes_per_row) * cp.tex_height));
++                }""",
++    )
+     return text
+ 
+ 
+@@ -1130,6 +1457,76 @@ def apply_a6_compute_wait_for_me_emitter(text: str) -> str:
+     return text
+ 
+ 
++def prepare_descriptors_a740(text: str) -> str:
++    # PR #201 (5f16a4a): depth pyramid mip validation (samples == 1, mips <= 15,
++    # D32F_S8 level-0 validated as D32F, 4 KiB-aligned array_pitch_bytes >= exact pyramid eff_layer).
++    return replace_once(
++        text,
++        """        const bool depth_pyramid =
++            params->array_pitch_bytes != 0u &&
++            (params->pixel_format == NM_FMT_DEPTH16_UNORM || params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
++             params->pixel_format == NM_FMT_STENCIL8 || params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
++        if (mips > 1u && !depth_pyramid) {
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++        }
++        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
++            params->gpu_va, 0u, 0u /* check_size=0 */,
++            params->width, params->height, params->stride_bytes,
++            params->pixel_format, samples, total_layers, &tiled);
++        if (tst != NM_EMIT_OK) {
++            return tst;
++        }
++        pitchalign_rel = tiled.pitchalign_rel;""",
++        """        const bool depth_pyramid =
++            params->array_pitch_bytes != 0u &&
++            samples == 1u &&
++            mips <= 15u &&
++            (params->pixel_format == NM_FMT_DEPTH16_UNORM || params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
++             params->pixel_format == NM_FMT_STENCIL8 || params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
++        if (mips > 1u && !depth_pyramid) {
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++        }
++        // For mipmapped combined D32F_S8, TPL1 samples the contiguous D32F mip pyramid
++        // (with TILE_ALL set below); validate level-0 geometry against D32F and enforce
++        // 4 KiB-aligned array_pitch_bytes >= exact pyramid eff_layer.
++        const uint16_t tiled_fmt =
++            (mips > 1u && params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8)
++                ? static_cast<uint16_t>(NM_FMT_DEPTH32_FLOAT)
++                : params->pixel_format;
++        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
++            params->gpu_va, 0u, 0u /* check_size=0 */,
++            params->width, params->height, params->stride_bytes,
++            tiled_fmt, samples, total_layers, &tiled);
++        if (tst != NM_EMIT_OK) {
++            return tst;
++        }
++        if (mips > 1u) {
++            if ((params->array_pitch_bytes & 0xFFFu) != 0u) {
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
++            }
++            uint64_t mip_layer = 0ULL;
++            for (uint32_t lvl = 0u; lvl < mips; ++lvl) {
++                const uint32_t lh = (params->height >> lvl) ? (params->height >> lvl) : 1u;
++                const uint32_t raw_p = (params->stride_bytes >> lvl) ? (params->stride_bytes >> lvl) : 1u;
++                const uint32_t lp =
++                    ((raw_p + tiled.pitch_align_bytes - 1u) / tiled.pitch_align_bytes) *
++                    tiled.pitch_align_bytes;
++                const uint32_t lh_al =
++                    ((lh + tiled.height_align - 1u) / tiled.height_align) *
++                    tiled.height_align;
++                mip_layer += static_cast<uint64_t>(lh_al) * static_cast<uint64_t>(lp);
++            }
++            mip_layer = (mip_layer + 4095ULL) & ~4095ULL;
++            if (mip_layer == 0ULL || mip_layer > UINT32_MAX ||
++                static_cast<uint64_t>(params->array_pitch_bytes) < mip_layer) {
++                return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
++            }
++            tiled.layer_size = params->array_pitch_bytes;
++        }
++        pitchalign_rel = tiled.pitchalign_rel;""",
++    )
++
++
+ def prepare(src_dir: Path, out_dir: Path) -> None:
+     if src_dir.resolve() == out_dir.resolve():
+         raise ValueError("Please use a separate output directory")
+@@ -1144,6 +1541,7 @@ def prepare(src_dir: Path, out_dir: Path) -> None:
+             encoding="utf-8",
+         )
+     for name, transform in (
++        ("descriptors_a740.cpp", prepare_descriptors_a740),
+         ("emitter.cpp", lambda s: apply_a6_compute_wait_for_me_emitter(prepare_emitter(s))),
+         ("ib_writer.cpp", lambda s: apply_a6_compute_wait_for_me_ib_writer(prepare_ib_writer(s))),
+         ("sysmem_3d.cpp", prepare_sysmem_3d),
+diff --git a/tools/stage4-native-metal/test_dynamic_scanout_ubwc.py b/tools/stage4-native-metal/test_dynamic_scanout_ubwc.py
+index a2271ea..a570916 100644
+--- a/tools/stage4-native-metal/test_dynamic_scanout_ubwc.py
++++ b/tools/stage4-native-metal/test_dynamic_scanout_ubwc.py
+@@ -53,8 +53,12 @@ def main() -> None:
+         assert "(surfFourCC == 0x26424741u /* '&BGA' */ && planeCount <= 2u)" in mm_text
+         assert "ubwc.total_bo_bytes == 21757952ULL" not in mm_text, \
+             "hardcoded 2944x1840 scanout UBWC constants must be replaced with dynamic layout"
+-        # Strict orthogonality: zero 10-bit or '&b38' code mixed in
+-        assert "0x26623338u" not in mm_text
++        # Strict orthogonality: zero 10-bit or '&b38' code mixed into scanout UBWC helpers
++        # (patch_lossless_b38_pitch() intentionally keeps '&b38' 16-line linear pitch accounting).
++        elig_pos = mm_text.index("nm_v2_validate_scanout_ubwc4_layout(")
++        elig_end = mm_text.index("static void nm_v2_release_scanout_ubwc_root", elig_pos) if "static void nm_v2_release_scanout_ubwc_root" in mm_text[elig_pos:] else elig_pos + 8000
++        assert "0x26623338u" not in mm_text[elig_pos:elig_end], \
++            "scanout UBWC helpers must not mix in '&b38' 10-bit compression"
+         assert "SCANOUT_UBWC_10BIT" not in mm_text
+         print("  [PASS] 01_dynamic_scanout_ubwc_and_bga_markers_and_orphan_removed")
+ 
+diff --git a/tools/stage4-native-metal/test_gl_bgfx_compat.py b/tools/stage4-native-metal/test_gl_bgfx_compat.py
+index 9fc1fe2..0a0eda5 100644
+--- a/tools/stage4-native-metal/test_gl_bgfx_compat.py
++++ b/tools/stage4-native-metal/test_gl_bgfx_compat.py
+@@ -62,8 +62,20 @@ def check_prepared_sources(frontend_mm: Path, pm4_dir: Path) -> None:
+     assert "NM_EXT2_FLAG_HAS_SAMPLE_MASK" in sysmem
+     assert ".sample_mask = hw_sample_mask," in sysmem
+ 
+-    # Verify photos/frontend.patch applies cleanly with zero fuzz.
++    # Verify NativeMetal-depth-frontend.patch + photos/frontend.patch apply cleanly
++    # with zero fuzz in the exact build-bundle-on-mac.sh order.
++    depth_patch = ROOT / "NativeMetal-depth-frontend.patch"
+     patch_file = ROOT / "photos" / "frontend.patch"
++    subprocess.run(
++        ["git", "apply", "--check", "--whitespace=nowarn", str(depth_patch)],
++        cwd=frontend_mm.parent,
++        check=True,
++    )
++    subprocess.run(
++        ["git", "apply", "--whitespace=nowarn", str(depth_patch)],
++        cwd=frontend_mm.parent,
++        check=True,
++    )
+     subprocess.run(
+         ["git", "apply", "--check", str(patch_file)],
+         cwd=frontend_mm.parent,
+diff --git a/tools/stage4-native-metal/test_gl_mipmap_target_arch.py b/tools/stage4-native-metal/test_gl_mipmap_target_arch.py
+index f4e1b51..8b47205 100644
+--- a/tools/stage4-native-metal/test_gl_mipmap_target_arch.py
++++ b/tools/stage4-native-metal/test_gl_mipmap_target_arch.py
+@@ -258,7 +258,18 @@ def check_staged_source_tree(src_root: Path, tmp: Path) -> None:
+     ):
+         (obj_dir / hdr).write_bytes((tool_dir / hdr).read_bytes())
+ 
+-    # 1. Verify photos/frontend.patch applies with 0 fuzz.
++    # 1. Verify NativeMetal-depth-frontend.patch + photos/frontend.patch apply with 0 fuzz
++    #    in the exact build-bundle-on-mac.sh order.
++    subprocess.run(
++        ["git", "apply", "--check", "--whitespace=nowarn", str(tool_dir / "NativeMetal-depth-frontend.patch")],
++        cwd=obj_dir,
++        check=True,
++    )
++    subprocess.run(
++        ["git", "apply", "--whitespace=nowarn", str(tool_dir / "NativeMetal-depth-frontend.patch")],
++        cwd=obj_dir,
++        check=True,
++    )
+     subprocess.run(
+         ["git", "apply", "--check", str(tool_dir / "photos/frontend.patch")],
+         cwd=obj_dir,
+diff --git a/tools/stage4-native-metal/test_iosurface_index_and_pr222_203.py b/tools/stage4-native-metal/test_iosurface_index_and_pr222_203.py
+index 62b404c..c36a448 100755
+--- a/tools/stage4-native-metal/test_iosurface_index_and_pr222_203.py
++++ b/tools/stage4-native-metal/test_iosurface_index_and_pr222_203.py
+@@ -82,7 +82,7 @@ def check_prepared_sources(frontend_mm: Path) -> None:
+     # PR #203 bug #3: _packA740Descriptor: must run null check + lock-free _cachedA740DescState
+     # fast-path BEFORE 540/543 swizzle, and _packA740DescriptorForMipLevel: must also apply it.
+     pack_pos = fe.index("- (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {")
+-    pack_end = fe.index("- (BOOL)_detachFromScratch {", pack_pos)
++    pack_end = fe.index("- (void)dealloc {", pack_pos)
+     pack_body = fe[pack_pos:pack_end]
+     null_pos = pack_body.index("if (!outDwords || !_desc || _res.gpu_va == 0) return NO;")
+     cache_pos = pack_body.index("if (_cachedA740DescState.load(std::memory_order_acquire) == 2u")
+-- 
+2.39.5 (Apple Git-154)
+

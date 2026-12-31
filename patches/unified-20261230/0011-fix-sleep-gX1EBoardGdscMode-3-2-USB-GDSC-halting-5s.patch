@@ -1,0 +1,35 @@
+From 0611292c795365f46f1b07ea26c0f8115c0c149f Mon Sep 17 00:00:00 2001
+From: yy <yy@Mi-MacBook-Pro.local>
+Date: Thu, 31 Dec 2026 23:17:30 +0800
+Subject: [PATCH 11/15] =?UTF-8?q?fix(sleep):=20=E5=B0=86=20gX1EBoardGdscMo?=
+ =?UTF-8?q?de=20=E9=BB=98=E8=AE=A4=E7=94=B1=203=20=E6=94=B9=E4=B8=BA=202?=
+ =?UTF-8?q?=EF=BC=8C=E9=81=BF=E5=85=8D=E6=8F=90=E5=89=8D=E6=96=AD=E7=94=B5?=
+ =?UTF-8?q?=20USB=20GDSC=20=E5=BC=95=E5=8F=91=20halting=20=E8=B6=85?=
+ =?UTF-8?q?=E6=97=B6=E4=B8=8E=205s=20=E6=AD=BB=E5=BE=AA=E7=8E=AF?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ tools/stage1-kc/native-display/X1EGopDisplay.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index f306207..15fafaf 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -6427,7 +6427,10 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_sleep_quiesce,
+                   "X1E M3: unified peripheral sleep quiesce bitmask");
+ 
+ // Campaign B1: Qualcomm X1E80100 GCC (0x00100000) 空闲 GDSC 分级门控与实时遥测
+-static volatile uint32_t gX1EBoardGdscMode = 3u; // 默认 3 (已实机验证 UFS+USB 12路 GDSC 全收放 0 超时)，可 boot-arg/sysctl 热退回 0..2
++// 默认 2（仅关 Tier 1 UFS/USB4 + Tier 2 USB4 PCIe Tunnel）：kIOMessageSystemWillSleep 早于
++// AppleUSBXHCI::lowerOnePowerStateTo() ~400 ms，mode=3 会提前 collapse 10 路 USB GDSC (0x3ff00)，
++// 导致 timed out halting、醒后 MMIO 全 0 与 5s reset failed 死循环；mode=2 实机验收 0 错误。
++static volatile uint32_t gX1EBoardGdscMode = 2u;
+ static volatile uint64_t gX1EBoardGdscSleepCnt = 0ULL;
+ static x1e_board_pwr::GdscSleepState gX1EBoardGdscLast = {};
+ 
+-- 
+2.39.5 (Apple Git-154)
+

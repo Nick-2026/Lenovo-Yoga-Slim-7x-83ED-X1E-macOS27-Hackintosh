@@ -1,0 +1,39 @@
+From 3bb27f3d4118175f1b12a37dbb6a61734d9cb75d Mon Sep 17 00:00:00 2001
+From: yy <yy@Mi-MacBook-Pro.local>
+Date: Thu, 31 Dec 2026 23:29:33 +0800
+Subject: [PATCH 12/15] =?UTF-8?q?feat(memlat):=20=E9=BB=98=E8=AE=A4?=
+ =?UTF-8?q?=E5=BC=80=E5=90=AF=20debug.x1e=5Fmemlat=5Ffloor=3D1=EF=BC=8C?=
+ =?UTF-8?q?=E4=BF=9D=E7=95=99=20x1e-memlat-floor=3D0=20=E5=9B=9E=E9=80=80?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ tools/stage1-kc/native-display/X1EGopDisplay.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 15fafaf..c8df838 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -3825,7 +3825,7 @@ static uint32_t gX1EMemlatDdrMinKhz = x1e_memlat::kDdrMinKhz;
+ static uint32_t gX1EMemlatLlccMinKhz = x1e_memlat::kLlccMinKhz;
+ static uint32_t gX1EMemlatQosMin = 0u;
+ static uint32_t gX1EMemlatUserDdrFloorKhz = x1e_memlat::kDdrMinKhz;
+-static volatile int gX1EMemlatFloorEnable = 0;
++static volatile int gX1EMemlatFloorEnable = 1;
+ static bool gX1EMemlatFloorAuto = false;
+ static uint64_t gX1EMemlatFloorRetryNs = 0ULL;
+ static x1e_memlat::MemlatFloorController gX1EMemlatFloor = {};
+@@ -9218,7 +9218,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     {
+         uint32_t mlMode = 0u;
+         PE_parse_boot_argn("x1e-memlat", &mlMode, sizeof(mlMode));
+-        uint32_t mlFloor = 0u;
++        uint32_t mlFloor = 1u;
+         PE_parse_boot_argn("x1e-memlat-floor", &mlFloor, sizeof(mlFloor));
+         __atomic_store_n(&gX1EMemlatFloorEnable, (mlFloor != 0u) ? 1 : 0, __ATOMIC_RELEASE);
+         if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
+-- 
+2.39.5 (Apple Git-154)
+

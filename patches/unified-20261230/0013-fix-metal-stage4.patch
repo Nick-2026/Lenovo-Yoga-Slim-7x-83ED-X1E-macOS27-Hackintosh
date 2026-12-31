@@ -1,0 +1,370 @@
+From 95120ec10ce0099f968858ba876958784e2becfc Mon Sep 17 00:00:00 2001
+From: yy <yy@Mi-MacBook-Pro.local>
+Date: Thu, 31 Dec 2026 23:52:27 +0800
+Subject: [PATCH 13/15] =?UTF-8?q?fix(metal):=20=E4=BF=AE=E5=A4=8D=20stage4?=
+ =?UTF-8?q?=20=E8=84=9A=E6=9C=AC=E4=B8=8E=E8=A1=A5=E4=B8=81=E9=94=9A?=
+ =?UTF-8?q?=E7=82=B9=E5=86=B2=E7=AA=81=EF=BC=8C=E6=89=93=E9=80=9A=E7=AB=AF?=
+ =?UTF-8?q?=E5=88=B0=E7=AB=AF=E6=9E=84=E5=BB=BA?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../NativeMetal-depth-frontend.patch          |  15 ++-
+ .../patches/NativeMetal-x1e-ycbcr-msl.patch   |  13 +-
+ .../prepare-air-sources.py                    |   4 +-
+ tools/stage4-native-metal/prepare-frontend.py | 112 ++++++++++++------
+ 4 files changed, 97 insertions(+), 47 deletions(-)
+
+diff --git a/tools/stage4-native-metal/NativeMetal-depth-frontend.patch b/tools/stage4-native-metal/NativeMetal-depth-frontend.patch
+index 6303323..c8a0620 100644
+--- a/tools/stage4-native-metal/NativeMetal-depth-frontend.patch
++++ b/tools/stage4-native-metal/NativeMetal-depth-frontend.patch
+@@ -84,8 +84,11 @@
+      uint64_t viewBytes = parentRes.size_bytes;
+      uint32_t hwW = _hwDescWidth ? _hwDescWidth : (uint32_t)_desc.width;
+      uint32_t hwH = _hwDescHeight ? _hwDescHeight : (uint32_t)_desc.height;
+-@@ -13293,7 +13336,7 @@
+-             sliceRange.location != 0 || sliceRange.length != parentSlices) {
++@@ -13293,10 +13336,10 @@
++             sliceRange.location != 0 || sliceRange.length != parentSlices ||
++             !nm_v2_ubwc_formats_compatible(parentFmt, viewFmt) ||
++             textureType == MTLTextureType1D || textureType == MTLTextureType3D ||
++             textureType == MTLTextureTypeTextureBuffer) {
+              return nil;
+          }
+ -    } else if (_layout == NM_LAYOUT_TILED_6_3) {
+@@ -93,7 +96,7 @@
+          // TILE6_3 allows full-surface format/swizzle reinterpret OR single-slice view (level 0, 4 KiB layer stride).
+          const BOOL fullSurface =
+              (levelRange.location == 0 && levelRange.length == parentMips &&
+-@@ -13337,28 +13380,38 @@
++@@ -13337,34 +13380,44 @@
+          // #237.3 (Mesa fd6_view.cc:161-205): point A740 base VA directly to absBaseLevel,
+          // set descriptor width/height/pitch to level absBaseLevel, MIPLVLS = levelRange.length - 1,
+          // and MIN_LOD_CLAMP = 0.0f so sample(level(k)), read(coord, 0), and get_width(0) are exact!
+@@ -140,6 +143,12 @@
+ +        if (useStencilMipPlane) {
+ +            overrideViewLayerSize = activeMip.layer_size_bytes;
+ +        }
++     } else if (levelRange.location == 0 && sliceRange.location > 0 && _layerSizeBytes > 0u) {
++         viewOffset = (uint64_t)sliceRange.location * (uint64_t)_layerSizeBytes;
++         viewBytes = (uint64_t)sliceRange.length * (uint64_t)_layerSizeBytes;
++         if (viewOffset >= parentRes.size_bytes || viewBytes > parentRes.size_bytes - viewOffset) {
++             return nil;
++         }
+      } else if (levelRange.location != 0 || sliceRange.location != 0) {
+          return nil;
+      }
+diff --git a/tools/stage4-native-metal/patches/NativeMetal-x1e-ycbcr-msl.patch b/tools/stage4-native-metal/patches/NativeMetal-x1e-ycbcr-msl.patch
+index 77a87c4..9e31796 100644
+--- a/tools/stage4-native-metal/patches/NativeMetal-x1e-ycbcr-msl.patch
++++ b/tools/stage4-native-metal/patches/NativeMetal-x1e-ycbcr-msl.patch
+@@ -716,14 +716,19 @@
+      const OSType surfFourCC = IOSurfaceGetPixelFormat(iosurface);
+      uint16_t ycbcrFmt = NM_FMT_NONE;
+      if (planeCount == 2 && plane == 0) {
+-@@ -37876,5 +38498,9 @@
++@@ -37876,8 +38498,11 @@
+          MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
+          if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+--        const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
++-        // Match the physical format used by the b3a8 RGB target. Leave
++-        // allocations, views, sampling formats and depth/stencil mapping alone.
++-        const uint16_t mapped = (uint64_t)ca.pixelFormat == 550u
++-            ? (uint16_t)NM_FMT_BGR10A2_UNORM : nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
+++        // Match the physical format used by the b3a8 RGB target (550) and WindowServer YCbCr targets (542/523).
+ +        const uint64_t rawCaFmt = (uint64_t)ca.pixelFormat;
+ +        const uint16_t mapped =
+-+            (rawCaFmt == 542ULL) ? NM_FMT_RGBA8_UNORM
+-+          : (rawCaFmt == 523ULL) ? NM_FMT_RGBA8_UNORM_SRGB
+++            (rawCaFmt == 550ULL) ? (uint16_t)NM_FMT_BGR10A2_UNORM
+++          : (rawCaFmt == 542ULL) ? (uint16_t)NM_FMT_RGBA8_UNORM
+++          : (rawCaFmt == 523ULL) ? (uint16_t)NM_FMT_RGBA8_UNORM_SRGB
+ +          : nm_v2_map_mtl_pixel_format(rawCaFmt);
+          if (mapped == NM_FMT_NONE) {
+              nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",
+diff --git a/tools/stage4-native-metal/prepare-air-sources.py b/tools/stage4-native-metal/prepare-air-sources.py
+index 4f04e8e..f414512 100644
+--- a/tools/stage4-native-metal/prepare-air-sources.py
++++ b/tools/stage4-native-metal/prepare-air-sources.py
+@@ -257,7 +257,7 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,""",
+     const NmAirCacheStatus enc_st = encode_cache_blob(key, shader, file_buf);
+     if (enc_st != NM_AIR_CACHE_STORED) return enc_st;
+ 
+-    const std::string sub = cache_subdir_path(cache_dir, *key);""",
++    const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);""",
+         """    std::vector<uint8_t> file_buf;
+     const NmAirCacheStatus enc_st = encode_cache_blob(key, shader, file_buf);
+     if (enc_st != NM_AIR_CACHE_STORED) return enc_st;
+@@ -267,7 +267,7 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,""",
+         return NM_AIR_CACHE_STORED;
+     }
+ 
+-    const std::string sub = cache_subdir_path(cache_dir, *key);""",
++    const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);""",
+     )
+     text = replace_once(
+         text,
+diff --git a/tools/stage4-native-metal/prepare-frontend.py b/tools/stage4-native-metal/prepare-frontend.py
+index 71a8470..6916eae 100644
+--- a/tools/stage4-native-metal/prepare-frontend.py
++++ b/tools/stage4-native-metal/prepare-frontend.py
+@@ -924,7 +924,6 @@ def prepare(source, output):
+     text = streamline_submissions(text)
+     text = wait_for_cg_surface_writes(text)
+     text = guard_wait_and_post_seal_handlers(text)
+-    text = upgrade_gl_bgfx_compat(text)
+     marker = "    uintptr_t _retainedRecent[64];"
+     text = replace_once(text, marker, marker + "\n    id _x1eVideoLease;\n    BOOL _x1eHasMultiPlane;\n    BOOL _x1eInlineSafeWaitsAtCommit;")
+     marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];"
+@@ -935,7 +934,6 @@ def prepare(source, output):
+         static Class const sBufCls = [NMV2Buffer class];
+         static Class const sHeapCls = [NMV2Heap class];
+         const Class oCls = object_getClass(obj);
+-        std::atomic<uint32_t> *gpuUseCounter = nullptr;
+         IOSurfaceRef srf = nullptr;
+         if (oCls == sTexCls) {
+             __unsafe_unretained NMV2Texture *rootT = (NMV2Texture *)obj;
+@@ -947,20 +945,9 @@ def prepare(source, output):
+                 if (!rootT->_parentTexture) break;
+                 rootT = rootT->_parentTexture;
+             }
+-            gpuUseCounter = rootT->_parentBuffer ? &rootT->_parentBuffer->_gpuUses : &rootT->_gpuUses;
+         } else if (oCls == sBufCls) {
+             __unsafe_unretained NMV2Buffer *b = (NMV2Buffer *)obj;
+             srf = b->_iosurface;
+-            gpuUseCounter = &b->_gpuUses;
+-        } else if (oCls == sHeapCls) {
+-            gpuUseCounter = &((NMV2Heap *)obj)->_gpuUses;
+-        }
+-        if (gpuUseCounter && __builtin_expect(!cb->_gpuUsesBegun, 1)) {
+-            if (__builtin_expect(cb->_gpuUsesInlineCount < kNMV2GpuUsesInlineCap, 1)) {
+-                cb->_gpuUsesInline[cb->_gpuUsesInlineCount++] = gpuUseCounter;
+-            } else {
+-                cb->_gpuUsesOverflow.push_back(gpuUseCounter);
+-            }
+         }
+         if (__builtin_expect(!cb->_x1eHasMultiPlane && srf && IOSurfaceGetPlaneCount(srf) >= 2, 0))
+             cb->_x1eHasMultiPlane = YES;
+@@ -1415,6 +1402,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
+     text = dynamic_threadgroup_source(text)
+     text = enable_ram_lru_worker_pool_and_ws_air_fallback(text)
+     text = compute_mip_writes(text)
++    text = upgrade_gl_bgfx_compat(text)
+     text = promote_non_iosurface_xr10_550(text)
+     text = approximate_bicubic_with_linear(text)
+     text = single_flight_air_compile(text)
+@@ -3084,10 +3072,14 @@ static inline BOOL nm_v2_get_format_block_info(""",
+     text = replace_once(
+         text,
+         """    NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
++    BOOL _depthStencilWriteDisabled;
++    uint16_t _effectiveSampleMask;
+     uint64_t _sdsVa;
+     uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
+     uint32_t _sdsDwords;""",
+         """    NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
++    BOOL _depthStencilWriteDisabled;
++    uint16_t _effectiveSampleMask;
+     uint64_t _sdsVa;
+     uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
+     uint32_t _sdsDwords;
+@@ -3165,7 +3157,19 @@ static inline BOOL nm_v2_get_format_block_info(""",
+         text,
+         """        bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
+         bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
+-        bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
++        const uint16_t encSampleMask = nm_v2_compute_effective_sample_mask(
++            pipeDesc.sample_count ? pipeDesc.sample_count : 1u,
++            _sampleMask, _sampleCoverage, _sampleCoverageInvert);
++        const uint16_t combinedSampleMask = (uint16_t)(_pipeline->_effectiveSampleMask & encSampleMask);
++        const BOOL hasDynamicSampleMaskOverride = (combinedSampleMask != _pipeline->_effectiveSampleMask);
++        if (hasDynamicSampleMaskOverride) {
++            dynExt2 = _pipeline->_hasExt2 ? _pipeline->_ext2 : NmV2RenderPipelineExt2{};
++            dynExt2.ext2_flags |= NM_V2_RP_EXT2_HAS_SAMPLE_MASK;
++            dynExt2.reserved0 = (uint32_t)combinedSampleMask;
++            bnd.ext2 = &dynExt2;
++        } else {
++            bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
++        }
+         bnd.vs_pvt_id = vsPvt.token_id;
+         bnd.vs_pvt_gen = vsPvt.token_generation;
+         bnd.vs_pvt_kind = vsPvt.token_kind;
+@@ -3174,7 +3178,8 @@ static inline BOOL nm_v2_get_format_block_info(""",
+         bnd.fs_pvt_gen = fsPvt.token_generation;
+         bnd.fs_pvt_kind = fsPvt.token_kind;
+         bnd.fs_pvt_flags = fsPvt.token_flags;
+-        if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
++        if (!hasDynamicSampleMaskOverride &&
++            _pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+             NMV2DeviceState *sdsDevSt = nm_v2_state(_cmdBuf->_device);
+             if (sdsDevSt != nil &&
+                 _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
+@@ -3189,7 +3194,19 @@ static inline BOOL nm_v2_get_format_block_info(""",
+         }""",
+         """        bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
+         bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
+-        bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
++        const uint16_t encSampleMask = nm_v2_compute_effective_sample_mask(
++            pipeDesc.sample_count ? pipeDesc.sample_count : 1u,
++            _sampleMask, _sampleCoverage, _sampleCoverageInvert);
++        const uint16_t combinedSampleMask = (uint16_t)(_pipeline->_effectiveSampleMask & encSampleMask);
++        const BOOL hasDynamicSampleMaskOverride = (combinedSampleMask != _pipeline->_effectiveSampleMask);
++        if (hasDynamicSampleMaskOverride) {
++            dynExt2 = _pipeline->_hasExt2 ? _pipeline->_ext2 : NmV2RenderPipelineExt2{};
++            dynExt2.ext2_flags |= NM_V2_RP_EXT2_HAS_SAMPLE_MASK;
++            dynExt2.reserved0 = (uint32_t)combinedSampleMask;
++            bnd.ext2 = &dynExt2;
++        } else {
++            bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
++        }
+         bnd.vs_pvt_id = vsPvt.token_id;
+         bnd.vs_pvt_gen = vsPvt.token_generation;
+         bnd.vs_pvt_kind = vsPvt.token_kind;
+@@ -3232,7 +3249,7 @@ static inline BOOL nm_v2_get_format_block_info(""",
+             bnd.mrt_ext = &mrtExtOverride;
+             useFp16Sds = matchesFp16Variant;
+         }
+-        if (!mrtFmtMismatch && _pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
++        if (!hasDynamicSampleMaskOverride && !mrtFmtMismatch && _pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+             if (sdsDevSt != nil &&
+                 _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
+                 nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
+@@ -3332,10 +3349,9 @@ def single_flight_air_compile(text):
+                             (void)airPack->store(cacheKey.bytes, blob, blobSize);
+                             free(blob);
+                         }
+-                    } else if (cacheDir) {
+-                        // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+-                        (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                     }
++                    // Always populate the in-process RAM cache; persist to disk when cacheDir is writable.
++                    (void)nm_air_cache_store(memOrWritableDir, &cacheKey, &compiled);
+                 }
+                 if (ast == NM_AIR_OK) {
+                     [st _scheduleDebouncedMallocRelief];
+@@ -3401,10 +3417,9 @@ def single_flight_air_compile(text):
+                                 (void)airPack->store(cacheKey.bytes, blob, blobSize);
+                                 free(blob);
+                             }
+-                        } else if (cacheDir) {
+-                            // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+-                            (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                         }
++                        // Always populate the in-process RAM cache; persist to disk when cacheDir is writable.
++                        (void)nm_air_cache_store(memOrWritableDir, &cacheKey, &compiled);
+                     }
+                     if (leaderEntry) {
+                         {
+@@ -4266,9 +4281,9 @@ static inline BOOL nm_v2_is_integer_nm_format(uint16_t fmt) {
+     )
+     text = replace_once(
+         text,
+-        "    if (nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, localDesc) != NM_EMIT_OK) {",
++        "    if (nm_a740_pack_texture_descriptor_ex(&p, swiz, _minLodClamp, localDesc) != NM_EMIT_OK) {",
+         """    uint8_t hwSwiz[4]{};
+-    nm_v2_effective_hw_swizzle(_desc.pixelFormat, _swizzle, hwSwiz);
++    nm_v2_effective_hw_swizzle(_desc.pixelFormat, swiz, hwSwiz);
+     if (nm_a740_pack_texture_descriptor_ex(&p, hwSwiz, _minLodClamp, localDesc) != NM_EMIT_OK) {""",
+     )
+ 
+@@ -5310,7 +5325,14 @@ static inline BOOL nm_v2_is_integer_nm_format(uint16_t fmt) {
+     )
+     text = replace_once(
+         text,
+-        """    if (!cb || !desc) return;
++        """    if (!cb || !desc) {
++        if (cb) [cb _endActiveEncoderKind:1u];
++        return;
++    }
++    struct ParallelEncGuard {
++        NMV2CommandBuffer *cb;
++        ~ParallelEncGuard() { [cb _endActiveEncoderKind:1u]; }
++    } guard{cb};
+     NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];
+     if (!realEnc) return;
+     NSUInteger idx = 0;
+@@ -5322,7 +5344,14 @@ static inline BOOL nm_v2_is_integer_nm_format(uint16_t fmt) {
+         ++idx;
+     }
+     [realEnc endEncoding];""",
+-        """    if (!cb || !desc) return;
++        """    if (!cb || !desc) {
++        if (cb) [cb _endActiveEncoderKind:1u];
++        return;
++    }
++    struct ParallelEncGuard {
++        NMV2CommandBuffer *cb;
++        ~ParallelEncGuard() { [cb _endActiveEncoderKind:1u]; }
++    } guard{cb};
+     // When any deferred sub-encoder dynamically sets a resolve texture while penc has
+     // MultisampleResolve/StoreAndMultisampleResolve with nil resolveTexture in desc,
+     // open realEnc with MTLStoreActionUnknown for those attachments, replay all sub-encoders
+@@ -5637,9 +5666,8 @@ static inline BOOL nm_v2_get_format_block_info(uint16_t fmt, NMV2FormatBlockInfo
+     const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);""",
+         """    const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+     // PR #202 safety: ASTC is strictly read-only linear compressed; reject MSAA, Memoryless,
+-    // RenderTarget, ShaderWrite, and UBWC on MTLHeap textures.
+-    if (nm_v2_astc_usage_invalid(fmt, sampleCount, desc.storageMode, desc.usage) ||
+-        (wantUbwc && nm_v2_is_astc_nm_format(fmt))) {
++    // RenderTarget, and ShaderWrite on MTLHeap textures.
++    if (nm_v2_astc_usage_invalid(fmt, sampleCount, desc.storageMode, desc.usage)) {
+         return nil;
+     }
+     const BOOL is3D = (desc.textureType == MTLTextureType3D);
+@@ -8272,8 +8300,10 @@ def harden_sysmem_policy_and_remove_vfs_polling(text):
+                     ? info.size_bytes
+                     : tiled.total_bo_bytes;
+                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+-                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+-                                                info.token_kind, info.token_flags);
++                if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
++                    nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
++                                                    info.token_kind, info.token_flags);
++                }
+             }
+         }"""
+     text = replace_once(text, tiled_pool_zero_marker, """        } else if (info.cpu_ptr) {
+@@ -8281,8 +8311,10 @@ def harden_sysmem_policy_and_remove_vfs_polling(text):
+                 ? info.size_bytes
+                 : tiled.total_bo_bytes;
+             memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+-            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+-                                            info.token_kind, info.token_flags);
++            if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
++                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
++                                                info.token_kind, info.token_flags);
++            }
+         }""")
+ 
+     linear_pool_zero_marker = """    } else if (info.cpu_ptr) {
+@@ -8296,8 +8328,10 @@ def harden_sysmem_policy_and_remove_vfs_polling(text):
+                 ? info.size_bytes
+                 : totalBytes;
+             memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+-            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+-                                            info.token_kind, info.token_flags);
++            if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
++                nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
++                                                info.token_kind, info.token_flags);
++            }
+         }
+     }"""
+     text = replace_once(text, linear_pool_zero_marker, """    } else if (info.cpu_ptr) {
+@@ -8305,8 +8339,10 @@ def harden_sysmem_policy_and_remove_vfs_polling(text):
+             ? info.size_bytes
+             : totalBytes;
+         memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+-        nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+-                                        info.token_kind, info.token_flags);
++        if (info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
++            nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
++                                            info.token_kind, info.token_flags);
++        }
+     }""")
+ 
+     # 3D RB Clear Draw writes cleared pixels into CCU color cache without issuing
+-- 
+2.39.5 (Apple Git-154)
+

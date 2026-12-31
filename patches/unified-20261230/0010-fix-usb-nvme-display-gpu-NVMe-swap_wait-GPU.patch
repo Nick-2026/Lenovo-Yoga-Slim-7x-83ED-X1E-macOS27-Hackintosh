@@ -1,0 +1,296 @@
+From 1393798d91186887eb80dcb72ac8150613cd0e77 Mon Sep 17 00:00:00 2001
+From: yy <yy@Mi-MacBook-Pro.local>
+Date: Thu, 31 Dec 2026 22:48:51 +0800
+Subject: [PATCH 10/15] =?UTF-8?q?fix(usb,nvme,display,gpu):=20=E4=BF=AE?=
+ =?UTF-8?q?=E5=A4=8D=E7=9D=A1=E7=9C=A0=E5=94=A4=E9=86=92=E6=97=B6=E5=BA=8F?=
+ =?UTF-8?q?=E6=AD=BB=E5=BE=AA=E7=8E=AF=E3=80=81NVMe=20=E4=BD=8E=E5=8A=9F?=
+ =?UTF-8?q?=E8=80=97=E8=B7=B3=E6=AD=A5=E3=80=81swap=5Fwait=20=E8=AF=AF?=
+ =?UTF-8?q?=E6=8A=A5=E5=8F=8A=20GPU=20=E8=BD=BB=E8=BD=BD=E9=AB=98=E9=A2=91?=
+ =?UTF-8?q?=E9=A9=BB=E7=95=99?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../stage1-kc/native-display/X1EBoardPower.h  |  4 +-
+ .../native-display/X1EGopDisplay.cpp          |  5 +-
+ .../native-display/test_sleep_board_power.cpp | 10 +++
+ tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp   | 14 +++--
+ tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp  |  7 ++-
+ tools/stage1-kc/native-usb/X1EUsbXhci.cpp     | 63 ++++++++++++-------
+ 6 files changed, 73 insertions(+), 30 deletions(-)
+
+diff --git a/tools/stage1-kc/native-display/X1EBoardPower.h b/tools/stage1-kc/native-display/X1EBoardPower.h
+index 7f7b3a6..f55091e 100644
+--- a/tools/stage1-kc/native-display/X1EBoardPower.h
++++ b/tools/stage1-kc/native-display/X1EBoardPower.h
+@@ -251,7 +251,7 @@ static inline void dwc3EnterSleep(const MmioBus &bus, uint32_t sleepMode, bool h
+     bus.wr32(bus.ctx, kDwc3RegGctl, sv.origGctl & ~kDwc3GctlDsblClkGtng);
+ }
+ 
+-static inline void dwc3ExitSleep(const MmioBus &bus, Dwc3SleepSave &sv)
++static inline void dwc3ExitSleep(const MmioBus &bus, Dwc3SleepSave &sv, bool restoreRunStop = true)
+ {
+     if (!sv.saved)
+         return;
+@@ -259,7 +259,7 @@ static inline void dwc3ExitSleep(const MmioBus &bus, Dwc3SleepSave &sv)
+     bus.wr32(bus.ctx, kDwc3RegGctl, sv.origGctl);
+     bus.wr32(bus.ctx, kDwc3RegGusb3PipeCtl, sv.origPipe3);
+     bus.wr32(bus.ctx, kDwc3RegGusb2PhyCfg, sv.origPhy2);
+-    if (sv.haltedXhci) {
++    if (restoreRunStop && sv.haltedXhci) {
+         bus.wr32(bus.ctx, sv.capLen + 0x00u, sv.origUsbCmd);
+         for (uint32_t t = 0u; t < 40u; ++t) {
+             if ((bus.rd32(bus.ctx, sv.capLen + 0x04u) & 1u) == 0u)
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 029e8fa..f306207 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -10480,7 +10480,10 @@ IOReturn XnuDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned i
+             fWaitLatchHeld++;
+         }
+     }
+-    if (result != kIOReturnSuccess && (++fWaitFailures <= 20 || fWaitFailures % 1000 == 0))
++    const bool normalLatchBusy = (result == kIOReturnBusy && timeout == 0 && fLatchPending &&
++                                  !at<IOMFBSwapIORequest *>(this, kSwapQueueFirst));
++    if (result != kIOReturnSuccess && !normalLatchBusy &&
++        (++fWaitFailures <= 20 || fWaitFailures % 1000 == 0))
+         IOLog("XnuDisplay: swap_wait(%u, 0x%x, %u) = 0x%x (%llu failures): onScreen %u power %u/%u powered %u started 0x%x current %p queue %p\n",
+               swapID, options, timeout, result, fWaitFailures, at<uint32_t>(this, kOnScreenSwapID), at<uint32_t>(this, kSystemPowerState),
+               at<uint32_t>(this, kAPIPowerState), at<uint32_t>(this, kHardwarePowered), at<uint8_t>(this, kHardwareStarted),
+diff --git a/tools/stage1-kc/native-display/test_sleep_board_power.cpp b/tools/stage1-kc/native-display/test_sleep_board_power.cpp
+index 18a6001..5338fb3 100644
+--- a/tools/stage1-kc/native-display/test_sleep_board_power.cpp
++++ b/tools/stage1-kc/native-display/test_sleep_board_power.cpp
+@@ -139,6 +139,16 @@ static void test_dwc3_sleep()
+     assert(!sv.saved);
+     assert(m.regs[0x20u / 4u] == 0x00000005u);
+     assert(m.regs[x1e_board_pwr::kDwc3RegGctl / 4u] == ((1u << 12) | 1u));
++
++    // Verify restoreRunStop=false keeps xHCI halted (HCH=1) for AppleUSBXHCI::raiseOnePowerStateTo().
++    x1e_board_pwr::dwc3EnterSleep(bus, 2u, false, sv);
++    assert(sv.saved && sv.haltedXhci);
++    assert((m.regs[0x24u / 4u] & 1u) == 1u);
++    x1e_board_pwr::dwc3ExitSleep(bus, sv, false);
++    assert(!sv.saved && !sv.haltedXhci);
++    assert((m.regs[0x20u / 4u] & 1u) == 0u);
++    assert((m.regs[0x24u / 4u] & 1u) == 1u);
++    assert(m.regs[x1e_board_pwr::kDwc3RegGctl / 4u] == ((1u << 12) | 1u));
+     printf("[PASS] test_dwc3_sleep\n");
+ }
+ 
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+index 9273631..d6706a5 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+@@ -1675,18 +1675,24 @@ static void gpuDcvsThread(void *, wait_result_t)
+             }
+         }
+         if (inputActive && rtLock == 0) {
+-            // Active mouse/trackpad/keyboard interaction: effMaxOpp on AC, balanced floor on battery.
+-            const uint32_t inputFloor = x1e_dcvs::clampOpp(knobs.inputFloorOpp, effMinOpp, effMaxOpp);
++            // Light desktop interaction (< 15% busy): floor at OPP 6 (800 MHz) to avoid pinning
++            // 1100+ MHz and triggering Fair thermal throttling; burst immediately under real load.
++            const uint32_t rawInputFloor = (sampleBusyPct < 15u && knobs.inputFloorOpp > 6u)
++                ? 6u : knobs.inputFloorOpp;
++            const uint32_t inputFloor = x1e_dcvs::clampOpp(rawInputFloor, effMinOpp, effMaxOpp);
+             if (want < inputFloor) {
+                 want = inputFloor;
+                 dcvsState.downCount = 0u;
+             }
+         } else if (animActive && !videoCadenceActive && rtLock == 0) {
+-            // Sustained UI animation: 1100/1250 MHz on AC, moderate floor on battery unless GPU busy >= 45%.
++            // Sustained UI animation: 800 MHz under very light load (< 15% busy), animFloorOpp
++            // under moderate load, effMaxOpp once busy >= animBusyThr.
+             const uint32_t animBusyThr = (pwrMode == 0u) ? 30u : 45u;
++            const uint32_t rawAnimFloor = (sampleBusyPct < 15u && knobs.animFloorOpp > 6u)
++                ? 6u : knobs.animFloorOpp;
+             const uint32_t animFloor = (sampleBusyPct >= animBusyThr)
+                 ? effMaxOpp
+-                : x1e_dcvs::clampOpp(knobs.animFloorOpp, effMinOpp, effMaxOpp);
++                : x1e_dcvs::clampOpp(rawAnimFloor, effMinOpp, effMaxOpp);
+             if (want < animFloor) {
+                 want = animFloor;
+                 dcvsState.downCount = 0u;
+diff --git a/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp b/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
+index 1e4eab8..32af398 100644
+--- a/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
++++ b/tools/stage1-kc/native-nvme/X1ENVMeBlock.cpp
+@@ -264,6 +264,7 @@ private:
+     IONotifier *sleep_notifier_ = nullptr;
+     X1EPlatformShared *shared_ = nullptr;
+     volatile uint32_t suspended_ = 0;
++    volatile uint32_t pm_suspended_ = 0; // Tracks IOPower setPowerState(kOff/kOn) separately from sleepWakeHandler.
+     uint8_t *klog_page_ = nullptr;
+     uint32_t klog_seq_ = 0;
+     uint32_t klog_last_pos_ = 0;
+@@ -1674,7 +1675,7 @@ X1ENVMeBlock::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevi
+         return kIOPMAckImplied;
+ 
+     if (powerStateOrdinal == x1epower::kOff) {
+-        if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) != 0u)
++        if (__atomic_load_n(&pm_suspended_, __ATOMIC_ACQUIRE) != 0u)
+             return kIOPMAckImplied;
+         const uint64_t t0 = nvmeNowMs();
+         if (log_timer_) {
+@@ -1722,6 +1723,7 @@ X1ENVMeBlock::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevi
+                 return kIOPMAckImplied;
+             }
+         }
++        __atomic_store_n(&pm_suspended_, 1u, __ATOMIC_RELEASE);
+         __atomic_store_n(&suspended_, 1u, __ATOMIC_RELEASE);
+         nvmeAspmEnterSleep();
+         __atomic_add_fetch(&sleep_ok_, 1ULL, __ATOMIC_RELAXED);
+@@ -1733,7 +1735,7 @@ X1ENVMeBlock::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevi
+         return kIOPMAckImplied;
+     }
+ 
+-    if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) == 0u)
++    if (__atomic_load_n(&pm_suspended_, __ATOMIC_ACQUIRE) == 0u)
+         return kIOPMAckImplied;
+     const uint64_t t0 = nvmeNowMs();
+     nvmeAspmExitSleep();
+@@ -1748,6 +1750,7 @@ X1ENVMeBlock::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevi
+         }
+     }
+     IOLockUnlock(io_lock_);
++    __atomic_store_n(&pm_suspended_, 0u, __ATOMIC_RELEASE);
+     __atomic_store_n(&suspended_, 0u, __ATOMIC_RELEASE);
+     __atomic_add_fetch(&wake_ok_, 1ULL, __ATOMIC_RELAXED);
+     __atomic_store_n(&last_wake_ms_, nvmeNowMs() - t0, __ATOMIC_RELEASE);
+diff --git a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+index ad79f69..d2d7559 100644
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -690,6 +690,7 @@ static volatile uint32_t gUsbSleepActive = 0u;
+ static volatile uint64_t gUsbSleepEntries = 0ULL;
+ static volatile uint64_t gUsbWakeEntries = 0ULL;
+ static volatile uint32_t gUsbHaltedMask = 0u;
++static volatile uint32_t gUsbSpiMaskedMask = 0u;
+ static x1e_board_pwr::Dwc3SleepSave gDwc3SleepSave[3] = {};
+ 
+ static uint32_t x1eUsbMmioRd32(void *ctx, uint32_t off)
+@@ -713,19 +714,17 @@ static void x1eUsbPreSleep()
+ {
+     const uint32_t mode = __atomic_load_n(&gUsbSleepMode, __ATOMIC_ACQUIRE);
+     __atomic_store_n(&gUsbSleepActive, 1u, __ATOMIC_RELEASE);
+-#if X1E_USB_ROUTE_IR0
+-    // route-ir0 零轮询模式：在时钟门控前先屏蔽 GICv3 Level SPI，避免停钟瞬态触发虚假电平中断
+-    for (uint32_t i = 0u; i < 3u; ++i) {
+-        if (__atomic_load_n(&gUsbIrqTel[i].attached, __ATOMIC_ACQUIRE) != 0u)
+-            (void)armcpu_spi_set_enabled(kControllers[i].spiIntid, false);
+-        __atomic_store_n(&gUsbIrqTel[i].active, 0u, __ATOMIC_RELEASE);
+-    }
+-#endif
+     if (mode == 0u)
+         return;
+ 
+-    uint32_t haltedMask = 0u;
++    // kIOMessageSystemWillSleep runs ~450 ms BEFORE AppleUSBXHCI::lowerOnePowerStateTo().
++    // Never halt a running xHCI, gate DWC3 clocks, enable SUSPHY, or mask its SPI while
++    // USBSTS.HCH == 0, or AppleUSBXHCI times out halting (0xe00002e9) and enters a 5s reset loop.
++    uint32_t gatedMask = 0u;
++    uint32_t deferredMask = 0u;
++    uint32_t spiMasked = 0u;
+     for (uint32_t i = 0u; i < 3u; ++i) {
++        gDwc3SleepSave[i] = {};
+         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+             kControllers[i].phys, kDwc3ProbeBytes, kIODirectionInOut);
+         if (!md) continue;
+@@ -736,8 +735,23 @@ static void x1eUsbPreSleep()
+         volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+         uint32_t capLen = mmioRead32(base, 0x00u) & 0xFFu;
+         uint32_t maxPorts = (mmioRead32(base, 0x04u) >> 24) & 0xFFu;
++        const bool validCap = (capLen >= 0x20u && capLen <= 0x100u && (capLen & 3u) == 0u);
++        const uint32_t usbSts = validCap ? mmioRead32(base, capLen + 0x04u) : 0u;
++        const bool alreadyHalted = validCap && ((usbSts & 1u) != 0u);
++        if (!alreadyHalted) {
++            deferredMask |= (1u << i);
++            map->release();
++            continue;
++        }
++#if X1E_USB_ROUTE_IR0
++        if (__atomic_load_n(&gUsbIrqTel[i].attached, __ATOMIC_ACQUIRE) != 0u) {
++            (void)armcpu_spi_set_enabled(kControllers[i].spiIntid, false);
++            spiMasked |= (1u << i);
++        }
++        __atomic_store_n(&gUsbIrqTel[i].active, 0u, __ATOMIC_RELEASE);
++#endif
+         bool hasConn = false;
+-        if (capLen >= 0x20u && capLen <= 0x100u && maxPorts > 0u && maxPorts <= 16u) {
++        if (maxPorts > 0u && maxPorts <= 16u) {
+             for (uint32_t p = 0u; p < maxPorts; ++p) {
+                 if (mmioRead32(base, capLen + 0x400u + p * 0x10u) & 1u) {
+                     hasConn = true;
+@@ -745,18 +759,20 @@ static void x1eUsbPreSleep()
+                 }
+             }
+         }
+-
+         x1e_board_pwr::MmioBus bus = { const_cast<uint32_t *>(base), x1eUsbMmioRd32, x1eUsbMmioWr32, x1eUsbDelayUs };
+-        x1e_board_pwr::dwc3EnterSleep(bus, mode, hasConn, gDwc3SleepSave[i]);
+-        if (gDwc3SleepSave[i].haltedXhci)
+-            haltedMask |= (1u << i);
++        // Pass mode=1 since controller is already halted; let AppleUSBXHCI own USBCMD.RS.
++        x1e_board_pwr::dwc3EnterSleep(bus, 1u, hasConn, gDwc3SleepSave[i]);
++        if (gDwc3SleepSave[i].saved)
++            gatedMask |= (1u << i);
+         map->release();
+     }
+-    __atomic_store_n(&gUsbHaltedMask, haltedMask, __ATOMIC_RELEASE);
++    __atomic_store_n(&gUsbSpiMaskedMask, spiMasked, __ATOMIC_RELEASE);
++    __atomic_store_n(&gUsbHaltedMask, gatedMask, __ATOMIC_RELEASE);
+     __atomic_add_fetch(&gUsbSleepEntries, 1ULL, __ATOMIC_RELAXED);
+     if (X1EPlatformShared *sh = x1ePlatformShared())
+         __atomic_fetch_or(&sh->sleepQuiesceMask, 1u << 4, __ATOMIC_RELEASE);
+-    IOLog("[x1e-usb] PreSleep DWC3 gate done (mode=%u halted_mask=%#x)\n", mode, haltedMask);
++    IOLog("[x1e-usb] PreSleep DWC3 gate done (mode=%u gated_mask=%#x deferred_mask=%#x spi_masked=%#x)\n",
++          mode, gatedMask, deferredMask, spiMasked);
+ }
+ 
+ static void x1eUsbPostWake()
+@@ -774,20 +790,23 @@ static void x1eUsbPostWake()
+ 
+         volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+         x1e_board_pwr::MmioBus bus = { const_cast<uint32_t *>(base), x1eUsbMmioRd32, x1eUsbMmioWr32, x1eUsbDelayUs };
+-        x1e_board_pwr::dwc3ExitSleep(bus, gDwc3SleepSave[i]);
++        // Never restore USBCMD.RS=1 here: AppleUSBXHCI::raiseOnePowerStateTo() requires HCH=1.
++        x1e_board_pwr::dwc3ExitSleep(bus, gDwc3SleepSave[i], false);
+         restored |= (1u << static_cast<uint32_t>(i));
+         map->release();
+     }
++    const uint32_t spiMasked = __atomic_exchange_n(&gUsbSpiMaskedMask, 0u, __ATOMIC_ACQ_REL);
+     __atomic_store_n(&gUsbHaltedMask, 0u, __ATOMIC_RELEASE);
+     __atomic_store_n(&gUsbSleepActive, 0u, __ATOMIC_RELEASE);
+ #if X1E_USB_ROUTE_IR0
+-    // DWC3 PHY/GCTL 恢复后再恢复原生 Level SPI，并唤醒后台线程同步状态
++    // DWC3 PHY/GCTL 恢复后再对称恢复被 PreSleep 屏蔽的原生 Level SPI，并唤醒后台线程同步状态
+     const bool wantIrq = __atomic_load_n(&gWantUsbIrq, __ATOMIC_ACQUIRE) != 0u;
+     for (uint32_t i = 0u; i < 3u; ++i) {
+         const bool att = __atomic_load_n(&gUsbIrqTel[i].attached, __ATOMIC_ACQUIRE) != 0u;
+         const bool storm = __atomic_load_n(&gUsbIrqTel[i].stormFallback, __ATOMIC_ACQUIRE) != 0u;
+         const bool live = __atomic_load_n(&gUsbIrqLiveMask[i], __ATOMIC_ACQUIRE) != 0u;
+-        if (x1e_usb_irq::useNativeSpi(wantIrq, att, storm, false) && live) {
++        if ((spiMasked & (1u << i)) != 0u &&
++            x1e_usb_irq::useNativeSpi(wantIrq, att, storm, false) && live) {
+             (void)armcpu_spi_set_enabled(kControllers[i].spiIntid, true);
+             __atomic_store_n(&gUsbIrqTel[i].active, 1u, __ATOMIC_RELEASE);
+         }
+@@ -796,10 +815,12 @@ static void x1eUsbPostWake()
+             thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(ev)));
+         }
+     }
++#else
++    (void)spiMasked;
+ #endif
+-    if (restored != 0u) {
++    if (restored != 0u || spiMasked != 0u) {
+         __atomic_add_fetch(&gUsbWakeEntries, 1ULL, __ATOMIC_RELAXED);
+-        IOLog("[x1e-usb] PostWake DWC3 restore done (restored_mask=%#x)\n", restored);
++        IOLog("[x1e-usb] PostWake DWC3 restore done (restored_mask=%#x spi_unmasked=%#x)\n", restored, spiMasked);
+     }
+ }
+ 
+-- 
+2.39.5 (Apple Git-154)
+
