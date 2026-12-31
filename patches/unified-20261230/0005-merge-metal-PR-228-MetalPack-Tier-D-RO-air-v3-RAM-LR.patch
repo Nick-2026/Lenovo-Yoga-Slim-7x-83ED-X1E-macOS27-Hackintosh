@@ -1,0 +1,2351 @@
+From 93c0010ed435cc60eb94a6cbce5284235d6db53a Mon Sep 17 00:00:00 2001
+From: yy <yy@Mi-MacBook-Pro.local>
+Date: Thu, 31 Dec 2026 16:11:46 +0800
+Subject: [PATCH 5/9] =?UTF-8?q?merge(metal):=20=E6=8C=89=E8=AF=AD=E4=B9=89?=
+ =?UTF-8?q?=E5=90=88=E5=85=A5=20PR=20#228=EF=BC=88=E6=B2=99=E7=9B=92=20Met?=
+ =?UTF-8?q?alPack=20Tier=20D=E3=80=81RO=20air-v3=20=E5=9B=9E=E9=80=80?=
+ =?UTF-8?q?=E4=B8=8E=20RAM=20=E7=9D=80=E8=89=B2=E5=99=A8=20LRU=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../stage4-native-metal/X1EMetalPackCache.hpp | 188 ++------
+ tools/stage4-native-metal/X1EPerfHelpers.hpp  | 384 ++++++++++++++++
+ .../build-bundle-on-mac.sh                    |   4 +-
+ .../prepare-air-sources.py                    | 199 +++++++-
+ tools/stage4-native-metal/prepare-frontend.py | 434 ++++++++++++++++++
+ .../test_cache_selector.cpp                   |  71 +++
+ .../test_large_stack_worker.cpp               | 228 ++++++---
+ .../stage4-native-metal/test_perf_helpers.cpp | 335 ++++++++++++++
+ .../test_sandbox_pack_and_ram_lru.py          | 267 +++++++++++
+ 9 files changed, 1890 insertions(+), 220 deletions(-)
+
+diff --git a/tools/stage4-native-metal/X1EMetalPackCache.hpp b/tools/stage4-native-metal/X1EMetalPackCache.hpp
+index 03e74cf..fcd3584 100644
+--- a/tools/stage4-native-metal/X1EMetalPackCache.hpp
++++ b/tools/stage4-native-metal/X1EMetalPackCache.hpp
+@@ -2,8 +2,7 @@
+ // X1EMetalPackCache.hpp — Standalone host-testable C++17 primitives for NativeAdrenoMetalV2:
+ //   1. MetalPackStore: crash-safe, zero-mmap, multi-process flock() flat-pack cache
+ //      compatible with macOS Seatbelt com.apple.metal/<tag>/(functions|libraries)[0-9]*.(data|list)(.tmp)?
+-//   2. CacheTargetSelector: generic bundle-ID + real open/write/unlink Tier A/B/C cache selection
+-//   3. LargeStackWorker: POD static persistent reusable 16 MiB stack worker (zero __cxa_atexit)
++//   2. CacheTargetSelector: generic bundle-ID + real open/write/unlink Tier A/B/C/D cache selection
+ //
+ // Zero XNU / Objective-C / Foundation headers; compiles cleanly on Linux & macOS (arm64e).
+ #pragma once
+@@ -1096,6 +1095,16 @@ inline CacheTarget select_cache_target_impl(const CacheEnvInputs &in,
+         if (!user_caches.empty() && !enclosing_bid.empty()) {
+             add_unique(join_path(user_caches, enclosing_bid));
+         }
++        // App Container / WKWebView sandboxes may only allow persistent com.apple.metal
++        // flat-pack writes under <user_caches>/<main_bid> or container <user_caches>.
++        // Append after existing candidates so Chrome/Electron resolution order is unchanged;
++        // <tmp_dir>/com.apple.metal is probed in Tier D after Tier C (TmpDir).
++        if (!user_caches.empty() && !in.main_bundle_id.empty()) {
++            add_unique(join_path(user_caches, in.main_bundle_id));
++        }
++        if (!user_caches.empty()) {
++            add_unique(user_caches);
++        }
+ 
+         char pack_probe[64];
+         std::snprintf(pack_probe, sizeof(pack_probe), "functions9999%lu.list.tmp", in.pid);
+@@ -1171,6 +1180,35 @@ inline CacheTarget select_cache_target_impl(const CacheEnvInputs &in,
+         }
+     }
+ 
++    // 6. Tier D (mode=metal-pack in tmp_dir): strict WebContent/Seatbelt fallback when
++    //    arbitrary files in tmp_dir are blocked by Seatbelt, permitting only Metal-regex
++    //    flat-pack files under <tmp_dir>/com.apple.metal/x1e-nmv2-v1.
++    if (!tmp_dir.empty()) {
++        char pack_probe[64];
++        std::snprintf(pack_probe, sizeof(pack_probe), "functions9999%lu.list.tmp", in.pid);
++        const std::string metal_dir = join_path(tmp_dir, "com.apple.metal");
++        const std::string pack_dir = join_path(metal_dir, "x1e-nmv2-v1");
++        bool dirs_ok = true;
++        if (ops.mkdir_fn(ops.ctx, metal_dir.c_str(), 0700) != 0 && errno != EEXIST) {
++            last_err = errno;
++            if (!detail::is_existing_dir(ops, metal_dir)) dirs_ok = false;
++        }
++        if (dirs_ok && ops.mkdir_fn(ops.ctx, pack_dir.c_str(), 0700) != 0 && errno != EEXIST) {
++            last_err = errno;
++            if (!detail::is_existing_dir(ops, pack_dir)) dirs_ok = false;
++        }
++        if (dirs_ok) {
++            int err = 0;
++            if (detail::probe_file_writable(ops, pack_dir, pack_probe, &err)) {
++                out.mode = CacheMode::MetalPack;
++                out.pack_dir = pack_dir;
++                out.last_err = 0;
++                return out;
++            }
++            if (err) last_err = err;
++        }
++    }
++
+     out.mode = CacheMode::Disabled;
+     out.last_err = last_err;
+     return out;
+@@ -1186,150 +1224,4 @@ inline CacheTarget select_cache_target(const CacheEnvInputs &in, const ProbeOps
+     return out;
+ }
+ 
+-// ============================================================================
+-// 5. Persistent Reusable 16 MiB Stack Worker (POD Static, Zero __cxa_atexit)
+-// ============================================================================
+-
+-inline constexpr size_t kLargeStackDefaultBytes = 16u << 20; // 16 MiB
+-
+-struct LargeStackWorker {
+-    pthread_mutex_t call_mu;
+-    pthread_mutex_t work_mu;
+-    pthread_cond_t  work_cond;
+-    pthread_cond_t  done_cond;
+-    pthread_t       worker_tid;
+-    bool            worker_ready;
+-    bool            has_work;
+-    bool            stop;
+-    bool            exited;
+-    void          (*fn)(void *);
+-    void           *ctx;
+-};
+-
+-static_assert(std::is_trivially_destructible<LargeStackWorker>::value,
+-              "LargeStackWorker must be trivially destructible (zero __cxa_atexit)");
+-
+-#define X1E_LARGE_STACK_WORKER_INIT { \
+-    PTHREAD_MUTEX_INITIALIZER, \
+-    PTHREAD_MUTEX_INITIALIZER, \
+-    PTHREAD_COND_INITIALIZER, \
+-    PTHREAD_COND_INITIALIZER, \
+-    pthread_t{}, false, false, false, false, nullptr, nullptr \
+-}
+-
+-namespace detail {
+-
+-inline void *large_stack_worker_main(void *arg) {
+-    auto *w = static_cast<LargeStackWorker *>(arg);
+-    pthread_mutex_lock(&w->work_mu);
+-    for (;;) {
+-        while (!w->has_work && !w->stop) {
+-            pthread_cond_wait(&w->work_cond, &w->work_mu);
+-        }
+-        if (w->stop && !w->has_work) {
+-            w->exited = true;
+-            w->worker_ready = false;
+-            pthread_cond_broadcast(&w->done_cond);
+-            pthread_mutex_unlock(&w->work_mu);
+-            return nullptr;
+-        }
+-        void (*local_fn)(void *) = w->fn;
+-        void *local_ctx = w->ctx;
+-        pthread_mutex_unlock(&w->work_mu);
+-
+-        struct DoneGuard {
+-            LargeStackWorker *worker;
+-            ~DoneGuard() {
+-                pthread_mutex_lock(&worker->work_mu);
+-                worker->fn = nullptr;
+-                worker->ctx = nullptr;
+-                worker->has_work = false;
+-                pthread_cond_signal(&worker->done_cond);
+-                // Keep work_mu locked for next iteration of outer loop.
+-            }
+-        } guard{w};
+-
+-        if (local_fn) {
+-            local_fn(local_ctx);
+-        }
+-    }
+-}
+-
+-} // namespace detail
+-
+-inline void large_stack_worker_run(LargeStackWorker *w,
+-                                   void (*fn)(void *),
+-                                   void *ctx,
+-                                   size_t stack_bytes = kLargeStackDefaultBytes) {
+-    if (!fn) return;
+-    if (!w) {
+-        fn(ctx);
+-        return;
+-    }
+-
+-    // Reentrancy guard (TSan-clean under work_mu; never acquires call_mu on recursive call).
+-    pthread_mutex_lock(&w->work_mu);
+-    const bool is_self = w->worker_ready && (pthread_equal(pthread_self(), w->worker_tid) != 0);
+-    pthread_mutex_unlock(&w->work_mu);
+-    if (is_self) {
+-        fn(ctx);
+-        return;
+-    }
+-
+-    pthread_mutex_lock(&w->call_mu);
+-    pthread_mutex_lock(&w->work_mu);
+-    if (!w->worker_ready) {
+-        w->stop = false;
+-        w->exited = false;
+-        pthread_attr_t attr;
+-        bool spawned = false;
+-        if (pthread_attr_init(&attr) == 0) {
+-            const bool attr_ok =
+-                (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0) &&
+-                (pthread_attr_setstacksize(&attr, stack_bytes) == 0);
+-            if (attr_ok) {
+-                pthread_t tid{};
+-                if (pthread_create(&tid, &attr, detail::large_stack_worker_main, w) == 0) {
+-                    w->worker_tid = tid;
+-                    w->worker_ready = true;
+-                    spawned = true;
+-                }
+-            }
+-            pthread_attr_destroy(&attr);
+-        }
+-        if (!spawned) {
+-            pthread_mutex_unlock(&w->work_mu);
+-            pthread_mutex_unlock(&w->call_mu);
+-            fn(ctx);
+-            return;
+-        }
+-    }
+-
+-    w->fn = fn;
+-    w->ctx = ctx;
+-    w->has_work = true;
+-    pthread_cond_signal(&w->work_cond);
+-    while (w->has_work) {
+-        pthread_cond_wait(&w->done_cond, &w->work_mu);
+-    }
+-    pthread_mutex_unlock(&w->work_mu);
+-    pthread_mutex_unlock(&w->call_mu);
+-}
+-
+-// Host-test-only graceful shutdown so sanitizers observe clean worker exit.
+-inline void large_stack_worker_shutdown_for_test(LargeStackWorker *w) {
+-    if (!w) return;
+-    pthread_mutex_lock(&w->call_mu);
+-    pthread_mutex_lock(&w->work_mu);
+-    if (w->worker_ready) {
+-        w->stop = true;
+-        pthread_cond_broadcast(&w->work_cond);
+-        while (!w->exited) {
+-            pthread_cond_wait(&w->done_cond, &w->work_mu);
+-        }
+-    }
+-    pthread_mutex_unlock(&w->work_mu);
+-    pthread_mutex_unlock(&w->call_mu);
+-}
+-
+ } // namespace x1e_metal_cache
+diff --git a/tools/stage4-native-metal/X1EPerfHelpers.hpp b/tools/stage4-native-metal/X1EPerfHelpers.hpp
+new file mode 100644
+index 0000000..3f036a7
+--- /dev/null
++++ b/tools/stage4-native-metal/X1EPerfHelpers.hpp
+@@ -0,0 +1,384 @@
++// SPDX-License-Identifier: MIT
++// Small host-testable helpers for NativeAdrenoMetalV2 user-space hot paths.
++#ifndef X1E_PERF_HELPERS_HPP
++#define X1E_PERF_HELPERS_HPP
++
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <exception>
++#include <iterator>
++#include <list>
++#include <mutex>
++#include <optional>
++#include <pthread.h>
++#include <string>
++#include <unistd.h>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++// Bounded pool of persistent large-stack workers. MTLCompiler.framework requests
++// (MSL -> AIR, request 13) and other codegen paths need a 16 MiB stack, and browsers
++// / multi-threaded Metal clients can issue several pipeline compiles concurrently.
++// This pool keeps up to maxWorkers large-stack threads alive (reclaiming idle workers
++// after idleTimeoutMs so TLS codegen services and 16 MiB stacks are returned to the OS).
++// Calls remain synchronous for the caller; nested calls from a pool worker and calls
++// from a forked child run inline without deadlock.
++class X1ELargeStackWorkerPool {
++public:
++    static constexpr uint64_t kDefaultIdleTimeoutMs = 60000ULL;
++
++    explicit X1ELargeStackWorkerPool(size_t maxWorkers = 4u,
++                                     size_t stackBytes = 16u << 20,
++                                     uint64_t idleTimeoutMs = kDefaultIdleTimeoutMs)
++        : maxWorkers_(maxWorkers ? maxWorkers : 1u),
++          stackBytes_(stackBytes),
++          idleTimeoutMs_(idleTimeoutMs),
++          ownerPid_(::getpid()) {}
++
++    ~X1ELargeStackWorkerPool() {
++        if (ownerPid_ != ::getpid()) return; // threads do not survive fork
++        std::vector<pthread_t> toJoin;
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            stopping_ = true;
++            toJoin.swap(threads_);
++        }
++        cv_.notify_all();
++        for (pthread_t th : toJoin) (void)pthread_join(th, nullptr);
++        // Wait for any idle-timed-out workers finishing their final detach/decrement
++        // before destroying mu_/cv_/exitCv_.
++        std::unique_lock<std::mutex> lk(mu_);
++        exitCv_.wait(lk, [this] { return detachingThreads_ == 0u; });
++    }
++
++    X1ELargeStackWorkerPool(const X1ELargeStackWorkerPool &) = delete;
++    X1ELargeStackWorkerPool &operator=(const X1ELargeStackWorkerPool &) = delete;
++
++    bool is_worker_thread() const noexcept {
++        return ownerPid_ == ::getpid() && tl_pool_ == this;
++    }
++
++    size_t worker_count() const {
++        std::lock_guard<std::mutex> lk(mu_);
++        return threads_.size();
++    }
++
++    // Runs fn(ctx) on one of the pool workers and waits for completion.
++    void run_sync(void (*fn)(void *), void *ctx) {
++        if (!fn) return;
++        if (ownerPid_ != ::getpid() || tl_pool_ == this) {
++            fn(ctx);
++            return;
++        }
++        Job job;
++        job.fn = fn;
++        job.ctx = ctx;
++        bool runInline = false;
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            if (stopping_) {
++                runInline = true;
++            } else {
++                queue_.push_back(&job);
++                if (busyWorkers_ + queue_.size() > threads_.size() &&
++                    threads_.size() < maxWorkers_) {
++                    if (!spawn_worker_locked() && threads_.empty()) {
++                        queue_.pop_back();
++                        runInline = true;
++                    }
++                }
++            }
++        }
++        if (runInline) {
++            fn(ctx);
++            return;
++        }
++        cv_.notify_one();
++        std::unique_lock<std::mutex> lk(job.doneMu);
++        job.doneCv.wait(lk, [&job] { return job.done; });
++#if defined(__cpp_exceptions)
++        if (job.ep) {
++            std::rethrow_exception(job.ep);
++        }
++#endif
++    }
++
++private:
++    struct Job {
++        void (*fn)(void *) = nullptr;
++        void *ctx = nullptr;
++        std::mutex doneMu;
++        std::condition_variable doneCv;
++        bool done = false;
++#if defined(__cpp_exceptions)
++        std::exception_ptr ep = nullptr;
++#endif
++    };
++
++    struct DoneGuard {
++        X1ELargeStackWorkerPool *pool;
++        Job *job;
++        ~DoneGuard() {
++            {
++                std::lock_guard<std::mutex> lk(pool->mu_);
++                --pool->busyWorkers_;
++            }
++            {
++                std::lock_guard<std::mutex> lk(job->doneMu);
++                job->done = true;
++                // Notify while holding doneMu: the caller may destroy this stack-allocated
++                // Job as soon as it observes done == true.
++                job->doneCv.notify_one();
++            }
++        }
++    };
++
++    static void *thread_main(void *arg) {
++        static_cast<X1ELargeStackWorkerPool *>(arg)->thread_loop();
++        return nullptr;
++    }
++
++    bool spawn_worker_locked() {
++        pthread_attr_t attr;
++        if (pthread_attr_init(&attr) != 0) return false;
++        pthread_t th{};
++        const bool configured = (pthread_attr_setstacksize(&attr, stackBytes_) == 0);
++        int rc = -1;
++        if (configured) rc = pthread_create(&th, &attr, &X1ELargeStackWorkerPool::thread_main, this);
++        pthread_attr_destroy(&attr);
++        if (rc != 0) return false;
++        threads_.push_back(th);
++        return true;
++    }
++
++    void thread_loop() {
++        tl_pool_ = this;
++        bool timedOut = false;
++        for (;;) {
++            Job *job = nullptr;
++            {
++                std::unique_lock<std::mutex> lk(mu_);
++                if (idleTimeoutMs_ > 0ULL) {
++                    cv_.wait_for(lk, std::chrono::milliseconds(idleTimeoutMs_),
++                                 [this] { return stopping_ || !queue_.empty(); });
++                } else {
++                    cv_.wait(lk, [this] { return stopping_ || !queue_.empty(); });
++                }
++                if (!queue_.empty()) {
++                    job = queue_.front();
++                    queue_.pop_front();
++                    ++busyWorkers_;
++                } else if (stopping_) {
++                    break;
++                } else if (idleTimeoutMs_ > 0ULL) {
++                    // Idle timeout: remove self from threads_ under mu_ and detach so
++                    // TLS destructors (e.g. MTLCodeGenServiceDestroy) run and the OS
++                    // immediately reclaims the 16 MiB worker stack.
++                    const pthread_t self = pthread_self();
++                    for (auto it = threads_.begin(); it != threads_.end(); ++it) {
++                        if (pthread_equal(*it, self) != 0) {
++                            threads_.erase(it);
++                            break;
++                        }
++                    }
++                    ++detachingThreads_;
++                    timedOut = true;
++                    break;
++                } else {
++                    continue;
++                }
++            }
++            {
++                DoneGuard guard{this, job};
++#if defined(__cpp_exceptions)
++                try {
++                    job->fn(job->ctx);
++                } catch (...) {
++                    job->ep = std::current_exception();
++                }
++#else
++                job->fn(job->ctx);
++#endif
++            }
++        }
++        tl_pool_ = nullptr;
++        if (timedOut) {
++            (void)pthread_detach(pthread_self());
++            std::lock_guard<std::mutex> lk(mu_);
++            --detachingThreads_;
++            if (detachingThreads_ == 0u) exitCv_.notify_all();
++        }
++    }
++
++    size_t maxWorkers_;
++    size_t stackBytes_;
++    uint64_t idleTimeoutMs_;
++    pid_t ownerPid_ = 0;
++    std::vector<pthread_t> threads_;
++    size_t busyWorkers_ = 0;
++    size_t detachingThreads_ = 0;
++    bool stopping_ = false;
++    mutable std::mutex mu_;
++    std::condition_variable cv_;
++    std::condition_variable exitCv_;
++    std::deque<Job *> queue_;
++    inline static thread_local const X1ELargeStackWorkerPool *tl_pool_ = nullptr;
++};
++
++// Thread-safe O(1) bounded LRU cache keyed by value (std::string), immune to
++// pointer-identity bugs (e.g. freshly constructed NSString * keys) and safe with
++// Objective-C ARC value types (evicted/replaced values are destroyed strictly
++// outside the cache mutex so arbitrary -dealloc never runs under lock).
++// Order invariant: lru_.front() is least-recently-used (evicted first),
++// lru_.back() is most-recently-used (promoted on every hit/put).
++template <typename Value>
++class X1EBoundedLruCache {
++public:
++    X1EBoundedLruCache(size_t maxEntries, size_t maxTotalBytes, size_t maxSingleBytes)
++        : maxEntries_(maxEntries ? maxEntries : 1u),
++          maxTotalBytes_(maxTotalBytes),
++          maxSingleBytes_(maxSingleBytes) {}
++
++    X1EBoundedLruCache(const X1EBoundedLruCache &) = delete;
++    X1EBoundedLruCache &operator=(const X1EBoundedLruCache &) = delete;
++
++    bool get(const std::string &key, Value &out) {
++        if (key.empty()) return false;
++        Value hit{};
++        bool found = false;
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            auto it = index_.find(key);
++            if (it != index_.end()) {
++                lru_.splice(lru_.end(), lru_, it->second);
++                hit = it->second->value;
++                found = true;
++            }
++        }
++        if (found) out = std::move(hit);
++        return found;
++    }
++
++    void put(std::string key, Value value, size_t valueBytes) {
++        if (key.empty() || valueBytes == 0u ||
++            valueBytes > maxSingleBytes_ || valueBytes > maxTotalBytes_) {
++            return;
++        }
++        std::vector<Value> toRelease;
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            auto it = index_.find(key);
++            if (it != index_.end()) {
++                totalBytes_ -= it->second->bytes;
++                toRelease.push_back(std::move(it->second->value));
++                it->second->value = std::move(value);
++                it->second->bytes = valueBytes;
++                totalBytes_ += valueBytes;
++                lru_.splice(lru_.end(), lru_, it->second);
++            } else {
++                lru_.push_back(Entry{std::move(key), std::move(value), valueBytes});
++                auto lastIt = std::prev(lru_.end());
++                index_.emplace(lastIt->key, lastIt);
++                totalBytes_ += valueBytes;
++            }
++            while (lru_.size() > maxEntries_ || totalBytes_ > maxTotalBytes_) {
++                auto victimIt = lru_.begin();
++                totalBytes_ -= victimIt->bytes;
++                index_.erase(victimIt->key);
++                toRelease.push_back(std::move(victimIt->value));
++                lru_.erase(victimIt);
++            }
++        }
++        // `toRelease` is destroyed here, strictly outside `mu_`.
++    }
++
++    size_t clear() {
++        std::vector<Value> toRelease;
++        size_t removed = 0u;
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            removed = lru_.size();
++            toRelease.reserve(removed);
++            for (auto &entry : lru_) {
++                toRelease.push_back(std::move(entry.value));
++            }
++            lru_.clear();
++            index_.clear();
++            totalBytes_ = 0u;
++        }
++        // `toRelease` is destroyed here, strictly outside `mu_`.
++        return removed;
++    }
++
++    // Memory-pressure eviction: on critical pressure, clear all entries; on warn,
++    // evict oldest LRU entries until both entry count and total bytes are halved.
++    // Destroyed values are always released strictly outside `mu_`.
++    size_t trim_for_memory_pressure(bool critical) {
++        if (critical) return clear();
++        std::vector<Value> toRelease;
++        size_t removed = 0u;
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            if (lru_.empty()) return 0u;
++            const size_t targetEntries = lru_.size() / 2u;
++            const size_t targetBytes = totalBytes_ / 2u;
++            while (!lru_.empty() && (lru_.size() > targetEntries || totalBytes_ > targetBytes)) {
++                auto victimIt = lru_.begin();
++                totalBytes_ -= victimIt->bytes;
++                index_.erase(victimIt->key);
++                toRelease.push_back(std::move(victimIt->value));
++                lru_.erase(victimIt);
++                ++removed;
++            }
++        }
++        return removed;
++    }
++
++    size_t entry_count() const {
++        std::lock_guard<std::mutex> lk(mu_);
++        return index_.size();
++    }
++
++    size_t order_size() const {
++        std::lock_guard<std::mutex> lk(mu_);
++        return lru_.size();
++    }
++
++    size_t total_bytes() const {
++        std::lock_guard<std::mutex> lk(mu_);
++        return totalBytes_;
++    }
++
++    std::optional<std::string> lru_key() const {
++        std::lock_guard<std::mutex> lk(mu_);
++        if (lru_.empty()) return std::nullopt;
++        return lru_.front().key;
++    }
++
++    std::optional<std::string> mru_key() const {
++        std::lock_guard<std::mutex> lk(mu_);
++        if (lru_.empty()) return std::nullopt;
++        return lru_.back().key;
++    }
++
++private:
++    struct Entry {
++        std::string key;
++        Value value;
++        size_t bytes = 0u;
++    };
++
++    size_t maxEntries_;
++    size_t maxTotalBytes_;
++    size_t maxSingleBytes_;
++    mutable std::mutex mu_;
++    std::list<Entry> lru_;
++    std::unordered_map<std::string, typename std::list<Entry>::iterator> index_;
++    size_t totalBytes_ = 0u;
++};
++
++#endif  // X1E_PERF_HELPERS_HPP
+diff --git a/tools/stage4-native-metal/build-bundle-on-mac.sh b/tools/stage4-native-metal/build-bundle-on-mac.sh
+index 8f12aa9..5c1319d 100755
+--- a/tools/stage4-native-metal/build-bundle-on-mac.sh
++++ b/tools/stage4-native-metal/build-bundle-on-mac.sh
+@@ -9,7 +9,7 @@ OUT_LOCAL="$ROOT/build/stage4-native-metal"
+ MAC_HOST="${MAC_HOST:-mac-builder}"  # SSH alias of a Mac (Apple Silicon or Intel x86_64; Xcode, Rust nightly, Homebrew llvm@22 + bison)
+ mkdir -p "$OUT_LOCAL"
+ 
+-scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-rust-sources.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,NativeMetal-depth-frontend.patch,patches/NativeMetal-x185.sha256,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1EAirCompilerPool.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp,X1ESurfaceFence.hpp,X1EThreadgroup.hpp,X1EMipWrite.hpp,X1EFreeWakeup.hpp,X1EW4bComputeAndRog.hpp,LICENSE.NativeMetal} "$MAC_HOST":~/x1e-native-metal/
++scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-rust-sources.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,NativeMetal-depth-frontend.patch,patches/NativeMetal-x185.sha256,X1EAirDigest.hpp,X1EPerfHelpers.hpp,X1EMetalPackCache.hpp,X1EAirCompilerPool.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp,X1ESurfaceFence.hpp,X1EThreadgroup.hpp,X1EMipWrite.hpp,X1EFreeWakeup.hpp,X1EW4bComputeAndRog.hpp,LICENSE.NativeMetal} "$MAC_HOST":~/x1e-native-metal/
+ ssh "$MAC_HOST" 'mkdir -p ~/x1e-native-metal/patches'
+ scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-family.patch,NativeMetal-x1e-ycbcr-msl.patch} "$MAC_HOST":~/x1e-native-metal/patches/
+ case "${X1E_PHOTOS_XR_TRACE:-0}" in
+@@ -71,7 +71,7 @@ echo "==> [1/5] Compiling air-to-nir (arm64e, NM_AIR_HAS_MESA=1, X1-85 enabled).
+ python3 "$WORK/prepare-air-sources.py" "$SRC/cpp/air-to-nir/src" "$OBJ/air"
+ python3 "$WORK/prepare-frontend.py" "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" "$OBJ/NativeAdrenoMetalV2.mm"
+ cp "$WORK/X1EAirDigest.hpp" "$OBJ/air/"
+-cp "$WORK/"{X1EMetalPackCache,X1EAirCompilerPool,X1ENpuOffload,X1EMpsGraphNpuCompiler,X1EMpsGraphNpuProfile,X1ESurfaceFence,X1EThreadgroup,X1EMipWrite,X1EFreeWakeup,X1EW4bComputeAndRog}.hpp "$OBJ/"
++cp "$WORK/"{X1EPerfHelpers,X1EMetalPackCache,X1EAirCompilerPool,X1ENpuOffload,X1EMpsGraphNpuCompiler,X1EMpsGraphNpuProfile,X1ESurfaceFence,X1EThreadgroup,X1EMipWrite,X1EFreeWakeup,X1EW4bComputeAndRog}.hpp "$OBJ/"
+ (cd "$OBJ" && git apply --whitespace=nowarn "$WORK/NativeMetal-depth-frontend.patch")
+ # Apply Apple1..Apple3 policy (with NM_V2_TEST_APPLE_FAMILY=0 opt-out) only to the generated TU so NativeMetal-x185.sha256 stays intact.
+ (cd "$OBJ" && git apply --check "$WORK/patches/NativeMetal-x1e-family.patch" && git apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-family.patch")
+diff --git a/tools/stage4-native-metal/prepare-air-sources.py b/tools/stage4-native-metal/prepare-air-sources.py
+index 19f304a..4f04e8e 100644
+--- a/tools/stage4-native-metal/prepare-air-sources.py
++++ b/tools/stage4-native-metal/prepare-air-sources.py
+@@ -22,6 +22,139 @@ def cache_source(text):
+                    "raw_data, 96, raw_data + 128, payload_bytes, calc_sha"):
+         text = replace_once(text, "nm::air::sha256_bytes_two_part(" + marker + ")",
+                             "x1e_air::digest(" + marker + ")")
++    # What narrow_simdgroups and memory_tables change must not come from a cache that was written before it.
++    for data, size in (("fe->bitcode_ptr", "fe->bitcode_size"), ("req->bitcode_bytes", "req->bitcode_size")):
++        hashing = f"nm::air::sha256_bytes({data}, {size}, payload_hash);"
++        text = replace_once(text, hashing, hashing + f"""
++        if (memmem({data}, {size}, "air.simdgroup.barrier", 21)) payload_hash[0] ^= 1;
++        if (memmem({data}, {size}, "air.indirect_buffer", 19)) payload_hash[0] ^= 2;""")
++    # Bounded thread-safe in-process LRU cache of authenticated NMAC v3 shader blobs.
++    # Avoids repeated open/fstat/read or cold AIR->NIR->IR3 compiles in sandboxed processes
++    # where writable disk cache directories may fail.
++    text = replace_once(
++        text,
++        "#include <map>\n#include <string>",
++        "#ifdef __APPLE__\n#include <dispatch/dispatch.h>\n#endif\n#include <list>\n#include <map>\n#include <string>\n#include <unordered_map>",
++    )
++    text = replace_once(
++        text,
++        "std::atomic<uint64_t> g_tmp_seq{1};",
++        """std::atomic<uint64_t> g_tmp_seq{1};
++
++struct X1EAirMemCache {
++    static constexpr size_t kMaxEntries = 1024u;
++    static constexpr size_t kMaxTotalBytes = 24u * 1024u * 1024u;
++    static constexpr size_t kMaxSingleBytes = 2u * 1024u * 1024u;
++
++    struct Entry {
++        std::string key;
++        std::shared_ptr<const std::vector<uint8_t>> blob;
++    };
++
++    std::mutex mu;
++    std::list<Entry> lru;
++    std::unordered_map<std::string, std::list<Entry>::iterator> index;
++    size_t total_bytes = 0u;
++
++    static std::string make_key(uint32_t chip_id, const char hex[65]) {
++        std::string k;
++        k.reserve(4u + 64u);
++        k.push_back(static_cast<char>(chip_id & 0xFFu));
++        k.push_back(static_cast<char>((chip_id >> 8) & 0xFFu));
++        k.push_back(static_cast<char>((chip_id >> 16) & 0xFFu));
++        k.push_back(static_cast<char>((chip_id >> 24) & 0xFFu));
++        k.append(hex, 64u);
++        return k;
++    }
++
++    std::shared_ptr<const std::vector<uint8_t>> get(uint32_t chip_id, const char hex[65]) {
++        const std::string k = make_key(chip_id, hex);
++        std::lock_guard<std::mutex> lk(mu);
++        auto it = index.find(k);
++        if (it == index.end()) return nullptr;
++        lru.splice(lru.begin(), lru, it->second);
++        return it->second->blob;
++    }
++
++    void put(uint32_t chip_id, const char hex[65], const uint8_t *data, size_t size) {
++        if (!data || size == 0u || size > kMaxSingleBytes) return;
++        std::string k = make_key(chip_id, hex);
++        auto blob = std::make_shared<const std::vector<uint8_t>>(data, data + size);
++        const size_t sz = blob->size();
++        std::lock_guard<std::mutex> lk(mu);
++        auto it = index.find(k);
++        if (it != index.end()) {
++            total_bytes -= it->second->blob->size();
++            it->second->blob = std::move(blob);
++            total_bytes += sz;
++            lru.splice(lru.begin(), lru, it->second);
++        } else {
++            lru.push_front(Entry{std::move(k), std::move(blob)});
++            index.emplace(lru.front().key, lru.begin());
++            total_bytes += sz;
++        }
++        while (lru.size() > kMaxEntries || total_bytes > kMaxTotalBytes) {
++            const auto &back = lru.back();
++            total_bytes -= back.blob->size();
++            index.erase(back.key);
++            lru.pop_back();
++        }
++    }
++
++    void put(uint32_t chip_id, const char hex[65], const std::vector<uint8_t> &bytes) {
++        put(chip_id, hex, bytes.data(), bytes.size());
++    }
++
++    // Memory-pressure eviction: critical clears all entries; warn evicts the oldest LRU half.
++    // All shared_ptr blobs are dropped strictly outside `mu`.
++    void trim_for_memory_pressure(bool critical) {
++        std::vector<std::shared_ptr<const std::vector<uint8_t>>> to_release;
++        {
++            std::lock_guard<std::mutex> lk(mu);
++            if (lru.empty()) return;
++            if (critical) {
++                to_release.reserve(lru.size());
++                for (auto &e : lru) to_release.push_back(std::move(e.blob));
++                lru.clear();
++                index.clear();
++                total_bytes = 0u;
++            } else {
++                const size_t target_entries = lru.size() / 2u;
++                const size_t target_bytes = total_bytes / 2u;
++                while (!lru.empty() && (lru.size() > target_entries || total_bytes > target_bytes)) {
++                    auto &back = lru.back();
++                    total_bytes -= back.blob->size();
++                    index.erase(back.key);
++                    to_release.push_back(std::move(back.blob));
++                    lru.pop_back();
++                }
++            }
++        }
++    }
++};
++
++X1EAirMemCache &x1e_air_mem_cache() {
++    static auto *cache = []() {
++        auto *c = new X1EAirMemCache();
++#ifdef __APPLE__
++        static dispatch_source_t sAirMemPressureSrc = nullptr;
++        sAirMemPressureSrc = dispatch_source_create(
++            DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
++            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
++            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
++        if (sAirMemPressureSrc) {
++            dispatch_source_set_event_handler(sAirMemPressureSrc, ^{
++                const unsigned long flags = dispatch_source_get_data(sAirMemPressureSrc);
++                c->trim_for_memory_pressure((flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0UL);
++            });
++            dispatch_resume(sAirMemPressureSrc);
++        }
++#endif
++        return c;
++    }();
++    return *cache;
++}""",
++    )
+     text = replace_once(
+         text,
+         """NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+@@ -107,11 +240,75 @@ NmAirCacheStatus nm_air_cache_decode_blob(const uint8_t *blob,
+         return NM_AIR_CACHE_ERR_INVALID;
+     }
+     std::memset(out_shader, 0, sizeof(*out_shader));
+-    return decode_cache_blob(blob, blob_size, chip_id, key, out_shader);
++    const NmAirCacheStatus st_dec = decode_cache_blob(blob, blob_size, chip_id, key, out_shader);
++    if (st_dec == NM_AIR_CACHE_HIT) {
++        x1e_air_mem_cache().put(chip_id, key->hex, blob, blob_size);
++    }
++    return st_dec;
+ }
+ 
+ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,""",
+     )
++    # Layer the in-process authenticated-blob RAM cache onto the encode/store and
++    # decode/load APIs (":mem:" directory bypasses disk).
++    text = replace_once(
++        text,
++        """    std::vector<uint8_t> file_buf;
++    const NmAirCacheStatus enc_st = encode_cache_blob(key, shader, file_buf);
++    if (enc_st != NM_AIR_CACHE_STORED) return enc_st;
++
++    const std::string sub = cache_subdir_path(cache_dir, *key);""",
++        """    std::vector<uint8_t> file_buf;
++    const NmAirCacheStatus enc_st = encode_cache_blob(key, shader, file_buf);
++    if (enc_st != NM_AIR_CACHE_STORED) return enc_st;
++
++    x1e_air_mem_cache().put(shader->reflection.chip_id, key->hex, file_buf);
++    if (std::strcmp(cache_dir, ":mem:") == 0) {
++        return NM_AIR_CACHE_STORED;
++    }
++
++    const std::string sub = cache_subdir_path(cache_dir, *key);""",
++    )
++    text = replace_once(
++        text,
++        """    std::memset(out_shader, 0, sizeof(*out_shader));
++
++    const std::string final_path = cache_entry_path(cache_dir, *key);""",
++        """    std::memset(out_shader, 0, sizeof(*out_shader));
++
++    if (auto cached = x1e_air_mem_cache().get(chip_id, key->hex)) {
++        if (decode_cache_blob(cached->data(), cached->size(), chip_id, key, out_shader) == NM_AIR_CACHE_HIT) {
++            return NM_AIR_CACHE_HIT;
++        }
++        std::memset(out_shader, 0, sizeof(*out_shader));
++    }
++    if (std::strcmp(cache_dir, ":mem:") == 0) {
++        return NM_AIR_CACHE_MISS;
++    }
++
++    const std::string final_path = cache_entry_path(cache_dir, *key);""",
++    )
++    text = replace_once(
++        text,
++        """    if (got != raw.size()) return NM_AIR_CACHE_ERR_CORRUPT;
++    return decode_cache_blob(raw.data(), raw.size(), chip_id, key, out_shader);""",
++        """    if (got != raw.size()) return NM_AIR_CACHE_ERR_CORRUPT;
++    const NmAirCacheStatus st_dec = decode_cache_blob(raw.data(), raw.size(), chip_id, key, out_shader);
++    if (st_dec == NM_AIR_CACHE_HIT) {
++        x1e_air_mem_cache().put(chip_id, key->hex, raw);
++    }
++    return st_dec;""",
++    )
++    text = replace_once(
++        text,
++        """            return decode_cache_blob(blob_copy.data(), blob_copy.size(), chip_id, key, out_shader);""",
++        """            const NmAirCacheStatus st_dec =
++                decode_cache_blob(blob_copy.data(), blob_copy.size(), chip_id, key, out_shader);
++            if (st_dec == NM_AIR_CACHE_HIT) {
++                x1e_air_mem_cache().put(chip_id, key->hex, blob_copy);
++            }
++            return st_dec;""",
++    )
+     return text
+ 
+ 
+diff --git a/tools/stage4-native-metal/prepare-frontend.py b/tools/stage4-native-metal/prepare-frontend.py
+index b63490a..47896dd 100644
+--- a/tools/stage4-native-metal/prepare-frontend.py
++++ b/tools/stage4-native-metal/prepare-frontend.py
+@@ -1413,6 +1413,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
+     text = sandbox_cache_and_ro_pcm(text)
+     text = air_compiler_pool(text)
+     text = dynamic_threadgroup_source(text)
++    text = enable_ram_lru_worker_pool_and_ws_air_fallback(text)
+     text = compute_mip_writes(text)
+     text = promote_non_iosurface_xr10_550(text)
+     text = approximate_bicubic_with_linear(text)
+@@ -2075,6 +2076,439 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+     )
+     return text
+ 
++
++def enable_ram_lru_worker_pool_and_ws_air_fallback(text):
++    """Enable in-process AIR/MSL RAM LRU caches (with memory-pressure trimming),
++    4-worker 16 MiB large-stack pool, raised PSO cache limits, and read-only
++    WindowServer live air-v3 fallback with first-probe Seatbelt EPERM/EACCES caching."""
++    # 1. Include X1EPerfHelpers.hpp and replace single LargeStackWorker with 4-worker pool.
++    text = replace_once(
++        text,
++        '#include "NativeMetalV2FFI.h"\n',
++        '#include "NativeMetalV2FFI.h"\n#include "X1EPerfHelpers.hpp"\n',
++    )
++    text = replace_once(
++        text,
++        """static x1e_metal_cache::LargeStackWorker sLargeStackWorker = X1E_LARGE_STACK_WORKER_INIT;
++
++static void nm_v2_run_block_on_worker(void *block) {
++    @autoreleasepool {
++        ((__bridge void (^)(void))block)();
++    }
++}
++
++static void nm_v2_on_large_stack(void (^body)(void)) {
++    if (!body) return;
++    x1e_metal_cache::large_stack_worker_run(&sLargeStackWorker,
++                                            nm_v2_run_block_on_worker,
++                                            (__bridge void *)body,
++                                            16u << 20);
++}""",
++        """static X1ELargeStackWorkerPool &nm_v2_mtl_large_stack_pool(void) {
++    // 4 persistent 16 MiB-stack workers allow concurrent MSL compiles instead of
++    // queuing behind one serialized worker; idle workers reclaim after 60 s.
++    static X1ELargeStackWorkerPool *pool = new X1ELargeStackWorkerPool(4u, 16u << 20);
++    return *pool;
++}
++
++static void nm_v2_run_block_on_worker(void *block) {
++    @autoreleasepool {
++        void (^body)(void) = (__bridge void (^)(void))block;
++        body();
++    }
++}
++
++static void nm_v2_on_large_stack(void (^body)(void)) {
++    if (!body) return;
++    X1ELargeStackWorkerPool &pool = nm_v2_mtl_large_stack_pool();
++    if (pool.is_worker_thread()) {
++        @autoreleasepool { body(); }
++        return;
++    }
++    void (^copied)(void) = [body copy];
++    pool.run_sync(&nm_v2_run_block_on_worker, (__bridge void *)copied);
++}""",
++    )
++
++    # 2. Raise PSO cache capacity to reduce shader recompilation churn in browsers/WindowServer.
++    text = replace_once(
++        text,
++        """static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
++    return nm_v2_is_window_server_proc() ? 256u : 128u;
++}""",
++        """static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
++    return nm_v2_is_window_server_proc() ? 1024u : 2048u;
++}""",
++    )
++
++    # 3. Cache Seatbelt EPERM/EACCES -> -1 on first probe for system AIR cache, and add
++    #    read-only fallback to WindowServer's live AIR cache (/private/var/tmp/NativeAdrenoMetal.cache/air-v3)
++    #    so UID 501 / non-strict-sandbox processes hit newly compiled WS shaders immediately
++    #    with zero Seatbelt denial log spam in strict sandboxes.
++    text = replace_once(
++        text,
++        """    static constexpr const char *kSysCachePath = "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
++    if (access(kSysCachePath, R_OK | X_OK) == 0) {
++        sState.store(1, std::memory_order_release);
++        return kSysCachePath;
++    }
++    return nullptr;
++}
++#endif""",
++        """    static constexpr const char *kSysCachePath = "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
++    if (access(kSysCachePath, R_OK | X_OK) == 0) {
++        sState.store(1, std::memory_order_release);
++        return kSysCachePath;
++    }
++    if (errno == EPERM || errno == EACCES) {
++        sState.store(-1, std::memory_order_release);
++    }
++    return nullptr;
++}
++
++static const char *nm_v2_ws_shared_air_cache_dir(void) {
++    static std::atomic<int> sState{0}; // 0=unchecked, 1=available, -1=disabled/denied
++    const int cur = sState.load(std::memory_order_acquire);
++    if (cur == 1) return "/private/var/tmp/NativeAdrenoMetal.cache/air-v3";
++    if (cur == -1) return nullptr;
++    const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
++    if (disableEnv && disableEnv[0] == '1') {
++        sState.store(-1, std::memory_order_release);
++        return nullptr;
++    }
++    static constexpr const char *kWsCachePath = "/private/var/tmp/NativeAdrenoMetal.cache/air-v3";
++    if (access(kWsCachePath, R_OK | X_OK) == 0) {
++        sState.store(1, std::memory_order_release);
++        return kWsCachePath;
++    }
++    if (errno == EPERM || errno == EACCES) {
++        sState.store(-1, std::memory_order_release);
++    }
++    return nullptr;
++}
++#endif""",
++    )
++
++    # 4. Wire in-process AIR RAM cache (":mem:") before pack/disk lookup, wire read-only
++    #    WindowServer live air-v3 fallback after system cache, and always populate RAM cache.
++    text = replace_once(
++        text,
++        """        if (!x1e_tg::current() && !captureDebug && (cacheDir || airPack || sysCacheDir || seedPack || seedDir)) {
++            if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
++                haveKey = true;
++            }
++        }
++        if (haveKey && airPack) {
++            std::vector<uint8_t> blob;
++            if (airPack->load(cacheKey.bytes, blob)) {
++                if (nm_air_cache_decode_blob(blob.data(), blob.size(), cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
++                    ast = NM_AIR_OK;
++                    cacheHit = true;
++                    sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
++                }
++            }
++        }
++        if (!cacheHit && haveKey && cacheDir) {
++            if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
++                ast = NM_AIR_OK;
++                cacheHit = true;
++                sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
++            }
++        }""",
++        """        const char *memOrWritableDir = cacheDir ? cacheDir : ":mem:";
++        // Dynamic threadgroup specializations have layout-dependent IR3; never reuse or
++        // publish them through the layout-agnostic AIR RAM/pack/disk cache.
++        if (!x1e_tg::current() && !captureDebug) {
++            if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
++                haveKey = true;
++            }
++        }
++        if (haveKey) {
++            if (nm_air_cache_load(":mem:", cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
++                ast = NM_AIR_OK;
++                cacheHit = true;
++                sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
++            }
++        }
++        if (!cacheHit && haveKey && airPack && !x1e_tg::current() && !captureDebug) {
++            std::vector<uint8_t> blob;
++            if (airPack->load(cacheKey.bytes, blob)) {
++                // On hit, nm_air_cache_decode_blob validates SHA-256/chip/key and backfills
++                // x1e_air_mem_cache so subsequent lookups hit ":mem:" with 0 pack reads.
++                if (nm_air_cache_decode_blob(blob.data(), blob.size(), cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
++                    ast = NM_AIR_OK;
++                    cacheHit = true;
++                    sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
++                }
++            }
++        }
++        if (!cacheHit && haveKey && std::strcmp(memOrWritableDir, ":mem:") != 0) {
++            if (nm_air_cache_load(memOrWritableDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
++                ast = NM_AIR_OK;
++                cacheHit = true;
++                sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
++            }
++        }""",
++    )
++    text = replace_once(
++        text,
++        """        if (!cacheHit && haveKey && sysCacheDir && (!cacheDir || strcmp(sysCacheDir, cacheDir) != 0)) {
++            if (nm_air_cache_load(sysCacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
++                ast = NM_AIR_OK;
++                cacheHit = true;
++                sAirCacheSysHits.fetch_add(1u, std::memory_order_relaxed);
++            }
++        }""",
++        """        if (!cacheHit && haveKey && sysCacheDir && (!cacheDir || strcmp(sysCacheDir, cacheDir) != 0)) {
++            if (nm_air_cache_load(sysCacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
++                ast = NM_AIR_OK;
++                cacheHit = true;
++                sAirCacheSysHits.fetch_add(1u, std::memory_order_relaxed);
++            }
++        }
++        if (!cacheHit && haveKey) {
++            const char *wsSharedDir = nm_v2_ws_shared_air_cache_dir();
++            if (wsSharedDir && (!cacheDir || strcmp(wsSharedDir, cacheDir) != 0) &&
++                (!sysCacheDir || strcmp(wsSharedDir, sysCacheDir) != 0)) {
++                if (nm_air_cache_load(wsSharedDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
++                    ast = NM_AIR_OK;
++                    cacheHit = true;
++                    sAirCacheSysHits.fetch_add(1u, std::memory_order_relaxed);
++                }
++            }
++        }""",
++    )
++    text = replace_once(
++        text,
++        """                if (ast == NM_AIR_OK && haveKey) {
++                    if (airPack) {
++                        uint8_t *blob = nullptr;
++                        size_t blobSize = 0;
++                        if (nm_air_cache_encode_blob(&cacheKey, &compiled, &blob, &blobSize) == NM_AIR_CACHE_STORED &&
++                            blob && blobSize > 0) {
++                            (void)airPack->store(cacheKey.bytes, blob, blobSize);
++                            free(blob);
++                        }
++                    } else if (cacheDir) {
++                        // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
++                        (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
++                    }
++                }""",
++        """                if (ast == NM_AIR_OK && haveKey) {
++                    if (airPack) {
++                        uint8_t *blob = nullptr;
++                        size_t blobSize = 0;
++                        if (nm_air_cache_encode_blob(&cacheKey, &compiled, &blob, &blobSize) == NM_AIR_CACHE_STORED &&
++                            blob && blobSize > 0) {
++                            (void)airPack->store(cacheKey.bytes, blob, blobSize);
++                            free(blob);
++                        }
++                    }
++                    // Always populate the in-process RAM cache; persist to disk when cacheDir is writable.
++                    (void)nm_air_cache_store(memOrWritableDir, &cacheKey, &compiled);
++                }""",
++    )
++
++    # 5. In-process MSL -> MTLB RAM LRU (64 entries / 32 MiB / 8 MiB single, with
++    #    DISPATCH_SOURCE_TYPE_MEMORYPRESSURE warn/critical trimming) + pack/disk/seed backfill.
++    msl_marker = """- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source
++                               options:(MTLCompileOptions *)options
++                                 error:(NSError **)error {"""
++    text = replace_once(
++        text,
++        msl_marker,
++        """#if NM_V2_HAS_AIR_COMPILER
++static constexpr size_t kX1EMslMemCacheMaxEntries = 64u;
++static constexpr size_t kX1EMslMemCacheMaxBytes = 32u * 1024u * 1024u;
++static constexpr size_t kX1EMslMemCacheMaxSingleBytes = 8u * 1024u * 1024u;
++
++static X1EBoundedLruCache<NSData *> &nm_v2_msl_mem_cache(void) {
++    static X1EBoundedLruCache<NSData *> *cache = nullptr;
++    static dispatch_source_t sSrc = nil;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        cache = new X1EBoundedLruCache<NSData *>(
++            kX1EMslMemCacheMaxEntries, kX1EMslMemCacheMaxBytes, kX1EMslMemCacheMaxSingleBytes);
++        sSrc = dispatch_source_create(
++            DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
++            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
++            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
++        if (sSrc) {
++            dispatch_source_set_event_handler(sSrc, ^{
++                @autoreleasepool {
++                    const unsigned long flags = dispatch_source_get_data(sSrc);
++                    (void)cache->trim_for_memory_pressure(
++                        (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0UL);
++                }
++            });
++            dispatch_resume(sSrc);
++        }
++    });
++    return *cache;
++}
++
++static NSData *nm_v2_msl_mem_cache_lookup(NSString *cachePath) {
++    if (!cachePath || cachePath.length == 0) return nil;
++    const char *utf8 = cachePath.UTF8String;
++    if (!utf8 || !utf8[0]) return nil;
++    NSData *hit = nil;
++    return nm_v2_msl_mem_cache().get(std::string(utf8), hit) ? hit : nil;
++}
++
++static void nm_v2_msl_mem_cache_store(NSString *cachePath, NSData *metallib) {
++    if (!cachePath || cachePath.length == 0 || !metallib ||
++        metallib.length < 4u || metallib.length > kX1EMslMemCacheMaxSingleBytes) {
++        return;
++    }
++    const char *utf8 = cachePath.UTF8String;
++    if (!utf8 || !utf8[0]) return;
++    NSData *immutable = [metallib copy];
++    if (!immutable || immutable.length < 4u || immutable.length > kX1EMslMemCacheMaxSingleBytes) {
++        return;
++    }
++    nm_v2_msl_mem_cache().put(std::string(utf8), immutable, static_cast<size_t>(immutable.length));
++}
++#endif
++
++""" + msl_marker,
++    )
++    text = replace_once(
++        text,
++        """        NSString *cachePath = mslPack ? nil : nm_v2_msl_cache_path(cacheKeyArgs, srcUtf8);
++
++        if (haveMslKey && mslPack) {
++            std::vector<uint8_t> cachedVec;
++            if (mslPack->load(mslKey, cachedVec) &&
++                cachedVec.size() >= 4u && memcmp(cachedVec.data(), "MTLB", 4) == 0) {
++                NSData *cached = [NSData dataWithBytes:cachedVec.data() length:(NSUInteger)cachedVec.size()];
++                NSError *cacheErr = nil;
++                id<MTLLibrary> cachedLib = [self _newLibraryFromMetallibNSData:cached error:&cacheErr];
++                if (cachedLib) {
++                    if ([cachedLib isKindOfClass:[NMV2Library class]]) {
++                        nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
++                    }
++                    return cachedLib;
++                }
++            }
++        } else if (cachePath.length > 0) {
++            // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
++            NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
++            if (cached) {
++                NSError *cacheErr = nil;
++                id<MTLLibrary> cachedLib = (cached.length >= 4u && memcmp(cached.bytes, "MTLB", 4) == 0)
++                    ? [self _newLibraryFromMetallibNSData:cached error:&cacheErr]
++                    : nil;
++                if (cachedLib) {
++                    if ([cachedLib isKindOfClass:[NMV2Library class]]) {
++                        nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
++                    }
++                    return cachedLib;
++                }
++                // Evict corrupt/truncated/poisoned cache entry and fall through to cold compile once.
++                (void)unlink(cachePath.UTF8String);
++            }
++        }
++        // Optional read-only system MSL seed pack (/Library/GPUBundles/NativeAdrenoMetal.cache/msl-v1/libraries0.{data,list}).
++        if (haveMslKey && sysMslSeed) {
++            std::vector<uint8_t> seedVec;
++            if (sysMslSeed->load(mslKey, seedVec) &&
++                seedVec.size() >= 4u && memcmp(seedVec.data(), "MTLB", 4) == 0) {
++                NSData *seedData = [NSData dataWithBytes:seedVec.data() length:(NSUInteger)seedVec.size()];
++                NSError *seedErr = nil;
++                id<MTLLibrary> seedLib = [self _newLibraryFromMetallibNSData:seedData error:&seedErr];
++                if (seedLib) {
++                    if ([seedLib isKindOfClass:[NMV2Library class]]) {
++                        nm_v2_library_adopt_compile_options((NMV2Library *)seedLib, options);
++                    }
++                    return seedLib;
++                }
++            }
++        }""",
++        """        NSString *cachePath = mslPack ? nil : nm_v2_msl_cache_path(cacheKeyArgs, srcUtf8);
++        char mslKeyHex[65]{};
++        if (haveMslKey) x1e_metal_cache::bytes_to_hex32(mslKey, mslKeyHex);
++        NSString *memKey = cachePath.length > 0 ? cachePath
++            : (haveMslKey ? [NSString stringWithFormat:@"pack:%s", mslKeyHex] : nil);
++        NSData *memCached = nm_v2_msl_mem_cache_lookup(memKey);
++        if (memCached && memCached.length >= 4u && memcmp(memCached.bytes, "MTLB", 4) == 0) {
++            NSError *memErr = nil;
++            id<MTLLibrary> memLib = [self _newLibraryFromMetallibNSData:memCached error:&memErr];
++            if (memLib) {
++                if ([memLib isKindOfClass:[NMV2Library class]]) {
++                    nm_v2_library_adopt_compile_options((NMV2Library *)memLib, options);
++                }
++                return memLib;
++            }
++            memCached = nil;
++        }
++        if (haveMslKey && mslPack) {
++            std::vector<uint8_t> cachedVec;
++            if (mslPack->load(mslKey, cachedVec) &&
++                cachedVec.size() >= 4u && memcmp(cachedVec.data(), "MTLB", 4) == 0) {
++                NSData *cached = [NSData dataWithBytes:cachedVec.data() length:(NSUInteger)cachedVec.size()];
++                NSError *cacheErr = nil;
++                id<MTLLibrary> cachedLib = [self _newLibraryFromMetallibNSData:cached error:&cacheErr];
++                if (cachedLib) {
++                    if ([cachedLib isKindOfClass:[NMV2Library class]]) {
++                        nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
++                    }
++                    nm_v2_msl_mem_cache_store(memKey, cached);
++                    return cachedLib;
++                }
++            }
++        } else if (cachePath.length > 0) {
++            NSData *cached = memCached;
++            if (!cached) {
++                // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
++                cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
++            }
++            if (cached) {
++                NSError *cacheErr = nil;
++                id<MTLLibrary> cachedLib = (cached.length >= 4u && memcmp(cached.bytes, "MTLB", 4) == 0)
++                    ? [self _newLibraryFromMetallibNSData:cached error:&cacheErr]
++                    : nil;
++                if (cachedLib) {
++                    if ([cachedLib isKindOfClass:[NMV2Library class]]) {
++                        nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
++                    }
++                    nm_v2_msl_mem_cache_store(memKey, cached);
++                    return cachedLib;
++                }
++                // Evict corrupt/truncated/poisoned cache entry and fall through to cold compile once.
++                (void)unlink(cachePath.UTF8String);
++            }
++        }
++        // Optional read-only system MSL seed pack (/Library/GPUBundles/NativeAdrenoMetal.cache/msl-v1/libraries0.{data,list}).
++        if (haveMslKey && sysMslSeed) {
++            std::vector<uint8_t> seedVec;
++            if (sysMslSeed->load(mslKey, seedVec) &&
++                seedVec.size() >= 4u && memcmp(seedVec.data(), "MTLB", 4) == 0) {
++                NSData *seedData = [NSData dataWithBytes:seedVec.data() length:(NSUInteger)seedVec.size()];
++                NSError *seedErr = nil;
++                id<MTLLibrary> seedLib = [self _newLibraryFromMetallibNSData:seedData error:&seedErr];
++                if (seedLib) {
++                    if ([seedLib isKindOfClass:[NMV2Library class]]) {
++                        nm_v2_library_adopt_compile_options((NMV2Library *)seedLib, options);
++                    }
++                    nm_v2_msl_mem_cache_store(memKey, seedData);
++                    return seedLib;
++                }
++            }
++        }""",
++    )
++    text = replace_once(
++        text,
++        """                // Publish to disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
++                if (memcmp(metallib.bytes, "MTLB", 4) == 0) {
++                    if (haveMslKey && mslPack) {""",
++        """                // Publish to RAM/pack/disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
++                if (memcmp(metallib.bytes, "MTLB", 4) == 0) {
++                    nm_v2_msl_mem_cache_store(memKey, metallib);
++                    if (haveMslKey && mslPack) {""",
++    )
++    return text
++
++
+ def air_compiler_pool(text):
+     """Enable bounded parallel NmAirCompiler pool and deadlock-free VS || FS compilation."""
+     text = replace_once(
+diff --git a/tools/stage4-native-metal/test_cache_selector.cpp b/tools/stage4-native-metal/test_cache_selector.cpp
+index 349937c..6d6d2b6 100644
+--- a/tools/stage4-native-metal/test_cache_selector.cpp
++++ b/tools/stage4-native-metal/test_cache_selector.cpp
+@@ -500,6 +500,76 @@ static void test_ro_pcm_discovery() {
+     std::printf("  [PASS] ro_pcm_dir (RO discovery w/o write probe, DISABLE_RO_PCM opt-out, writable pcm_dir precedence)\n");
+ }
+ 
++static void test_wkwebview_container_and_tmp_metal_pack_fallback() {
++    // 1. App Container / WKWebView sandbox: darwin_cache and user_caches/<bid> are blocked,
++    //    only container <user_caches>/com.apple.metal/... is writable via Metal regex.
++    {
++        const std::string root = make_temp_dir("wkweb_container");
++        const std::string dc_base = join_path(root, "C");
++        const std::string container_caches = join_path(root, "Container/Data/Library/Caches");
++        const std::string tmp = join_path(root, "T");
++        assert(::mkdir(dc_base.c_str(), 0700) == 0);
++        assert(::mkdir(join_path(root, "Container").c_str(), 0700) == 0);
++        assert(::mkdir(join_path(root, "Container/Data").c_str(), 0700) == 0);
++        assert(::mkdir(join_path(root, "Container/Data/Library").c_str(), 0700) == 0);
++        assert(::mkdir(container_caches.c_str(), 0700) == 0);
++        assert(::mkdir(tmp.c_str(), 0700) == 0);
++
++        ChromeSeatbeltSim sim(container_caches);
++        ProbeOps ops = sim.ops();
++
++        CacheEnvInputs in{};
++        in.euid = 501;
++        in.uid = 501;
++        in.pid = 7771;
++        in.darwin_cache_dir = dc_base;
++        in.user_caches_dir = container_caches;
++        in.tmp_dir = tmp;
++        in.main_bundle_id = "com.apple.WebKit.WebContent";
++        in.os_version = "26C62";
++        in.sys_msl_seed_dir = join_path(root, "no-seed");
++
++        const CacheTarget t = select_cache_target(in, &ops);
++        assert(t.mode == CacheMode::MetalPack);
++        assert(t.pack_dir == join_path(container_caches, "com.apple.metal/x1e-nmv2-v1"));
++        assert(t.last_err == 0);
++        rm_rf_dir(root);
++    }
++
++    // 2. Strict WebContent sandbox (Tier D): only <tmp_dir>/com.apple.metal/... matches Metal regex.
++    {
++        const std::string root = make_temp_dir("webcontent_tmp_tier_d");
++        const std::string dc_base = join_path(root, "C");
++        const std::string caches = join_path(root, "Caches");
++        const std::string tmp = join_path(root, "T");
++        assert(::mkdir(dc_base.c_str(), 0700) == 0);
++        assert(::mkdir(caches.c_str(), 0700) == 0);
++        assert(::mkdir(tmp.c_str(), 0700) == 0);
++
++        ChromeSeatbeltSim sim(tmp);
++        ProbeOps ops = sim.ops();
++
++        CacheEnvInputs in{};
++        in.euid = 501;
++        in.uid = 501;
++        in.pid = 7772;
++        in.darwin_cache_dir = dc_base;
++        in.user_caches_dir = caches;
++        in.tmp_dir = tmp;
++        in.main_bundle_id = "com.apple.WebKit.WebContent";
++        in.os_version = "26C62";
++        in.sys_msl_seed_dir = join_path(root, "no-seed");
++
++        const CacheTarget t = select_cache_target(in, &ops);
++        assert(t.mode == CacheMode::MetalPack);
++        assert(t.pack_dir == join_path(tmp, "com.apple.metal/x1e-nmv2-v1"));
++        assert(t.last_err == 0);
++        rm_rf_dir(root);
++    }
++
++    std::printf("  [PASS] WKWebView container & Tier D tmp_dir MetalPack fallback\n");
++}
++
+ int main() {
+     std::printf("=== test_cache_selector ===\n");
+     test_generic_bundle_id_helpers();
+@@ -508,6 +578,7 @@ int main() {
+     test_tier_b_generic_electron_and_app_sandbox();
+     test_special_modes_preserved();
+     test_ro_pcm_discovery();
++    test_wkwebview_container_and_tmp_metal_pack_fallback();
+     std::printf("ALL test_cache_selector CHECKS PASSED!\n");
+     return 0;
+ }
+diff --git a/tools/stage4-native-metal/test_large_stack_worker.cpp b/tools/stage4-native-metal/test_large_stack_worker.cpp
+index ec92e1c..e01b40a 100644
+--- a/tools/stage4-native-metal/test_large_stack_worker.cpp
++++ b/tools/stage4-native-metal/test_large_stack_worker.cpp
+@@ -1,24 +1,34 @@
+ // SPDX-License-Identifier: MIT
+-// Host unit test: X1EMetalPackCache.hpp LargeStackWorker
++// Host unit test: X1EPerfHelpers.hpp X1ELargeStackWorkerPool (sole large-stack executor;
++// replaces the duplicate single-thread LargeStackWorker previously in X1EMetalPackCache.hpp).
+ // Verifies:
+-//   - POD static initialization (zero __cxa_atexit, trivially destructible)
+-//   - 100 calls reuse ONE single pthread_t (no per-call pthread_create/join!)
+-//   - Worker stack size >= 16 MiB (verified via pthread_getattr_np / deep 4 MiB stack probe)
+-//   - Recursive invocation from inside the worker runs inline with ZERO deadlock
+-//   - Multi-thread concurrent callers serialize safely (TSan clean)
+-#include "X1EMetalPackCache.hpp"
++//   - 100 calls on a 1-worker pool reuse ONE single pthread_t (no per-call pthread_create/join)
++//   - Worker stack size >= 16 MiB (verified via pthread_get_stacksize_np + 2 MiB stack frame)
++//   - 4-worker pool executes concurrent callers safely with <= 4 worker threads
++//   - Recursive invocation from inside a worker runs inline with ZERO deadlock
++//   - Forked child safely executes inline without joining/waiting on parent's dead worker tids
++//   - RAII DoneGuard propagates exceptions without deadlock and keeps pool healthy
++//   - Configurable idle-timeout worker reclamation releases TLS + stack and respawns on demand
++#include "X1EPerfHelpers.hpp"
+ 
+ #include <atomic>
+ #include <cassert>
++#include <chrono>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
++#include <mutex>
+ #include <pthread.h>
++#include <set>
++#include <stdexcept>
++#include <sys/wait.h>
++#include <thread>
++#include <unistd.h>
+ #include <vector>
+ 
+-using namespace x1e_metal_cache;
++namespace {
+ 
+-static LargeStackWorker gWorker = X1E_LARGE_STACK_WORKER_INIT;
++constexpr size_t kLargeStackDefaultBytes = 16u << 20;
+ 
+ struct ProbeCtx {
+     pthread_t seen_tid{};
+@@ -27,40 +37,42 @@ struct ProbeCtx {
+     int depth = 0;
+     int max_depth = 0;
+     pthread_t nested_tid{};
++    X1ELargeStackWorkerPool *pool = nullptr;
+ };
+ 
+-__attribute__((noinline)) static uint32_t exercise_large_stack_frame(uint32_t seed) {
++__attribute__((noinline)) uint32_t exercise_large_stack_frame(uint32_t seed) {
+     // Allocate 2 MiB on the worker stack (would overflow default 512 KiB macOS pthread stack!).
+     volatile uint8_t buf[2u * 1024u * 1024u];
+     buf[0] = static_cast<uint8_t>(seed & 0xFFu);
+-    buf[sizeof(buf) - 1u] = static_cast<uint8_t>((seed >> 8) & 0xFFu);
+-    buf[sizeof(buf) / 2u] = static_cast<uint8_t>((seed >> 16) & 0xFFu);
++    buf[sizeof(buf) / 2u] = static_cast<uint8_t>((seed >> 8) & 0xFFu);
++    buf[sizeof(buf) - 1u] = static_cast<uint8_t>((seed >> 16) & 0xFFu);
+     return static_cast<uint32_t>(buf[0]) +
+            (static_cast<uint32_t>(buf[sizeof(buf) / 2u]) << 8) +
+            (static_cast<uint32_t>(buf[sizeof(buf) - 1u]) << 16);
+ }
+ 
+-static size_t query_current_thread_stack_size() {
++size_t query_current_thread_stack_size() {
+ #ifdef __APPLE__
+     return pthread_get_stacksize_np(pthread_self());
+ #else
+     pthread_attr_t attr;
+-    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
+     size_t sz = 0;
+-    (void)pthread_attr_getstacksize(&attr, &sz);
+-    pthread_attr_destroy(&attr);
++    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
++        (void)pthread_attr_getstacksize(&attr, &sz);
++        pthread_attr_destroy(&attr);
++    }
+     return sz;
+ #endif
+ }
+ 
+-static void probe_callback(void *raw) {
++void probe_callback(void *raw) {
+     auto *ctx = static_cast<ProbeCtx *>(raw);
+     ctx->seen_tid = pthread_self();
+     ctx->stack_bytes = query_current_thread_stack_size();
+     ctx->checksum = exercise_large_stack_frame(0x123456u);
+ }
+ 
+-static void recursive_callback(void *raw) {
++void recursive_callback(void *raw) {
+     auto *ctx = static_cast<ProbeCtx *>(raw);
+     ctx->depth += 1;
+     if (ctx->depth == 1) {
+@@ -69,89 +81,167 @@ static void recursive_callback(void *raw) {
+         ctx->nested_tid = pthread_self();
+     }
+     if (ctx->depth < ctx->max_depth) {
+-        large_stack_worker_run(&gWorker, recursive_callback, ctx);
++        ctx->pool->run_sync(recursive_callback, ctx);
+     }
+ }
+ 
+-struct MtArg {
+-    int id;
+-    pthread_t expected_worker_tid;
+-    std::atomic<int> *counter;
+-};
+-
+ struct MtWorkCtx {
+-    pthread_t expected_worker_tid;
++    std::mutex *mu;
++    std::set<std::thread::id> *worker_ids;
+     std::atomic<int> *counter;
+ };
+ 
+-static void mt_work_cb(void *raw) {
++void mt_work_cb(void *raw) {
+     auto *wctx = static_cast<MtWorkCtx *>(raw);
+-    assert(pthread_equal(pthread_self(), wctx->expected_worker_tid) != 0);
++    {
++        std::lock_guard<std::mutex> lk(*wctx->mu);
++        wctx->worker_ids->insert(std::this_thread::get_id());
++    }
+     wctx->counter->fetch_add(1, std::memory_order_relaxed);
+ }
+ 
+-static void *mt_caller(void *raw) {
+-    auto *arg = static_cast<MtArg *>(raw);
+-    for (int i = 0; i < 25; ++i) {
+-        MtWorkCtx wctx{arg->expected_worker_tid, arg->counter};
+-        large_stack_worker_run(&gWorker, mt_work_cb, &wctx);
+-    }
+-    return nullptr;
+-}
++} // namespace
+ 
+ int main() {
+-    std::printf("=== test_large_stack_worker ===\n");
+-    static_assert(std::is_trivially_destructible<LargeStackWorker>::value, "POD required");
++    std::printf("=== test_large_stack_worker (X1ELargeStackWorkerPool) ===\n");
+ 
+     const pthread_t main_tid = pthread_self();
+-    pthread_t first_worker_tid{};
+-
+-    // 1. 100 calls reuse ONE single pthread_t and run on >= 16 MiB stack
+-    for (int i = 0; i < 100; ++i) {
+-        ProbeCtx ctx{};
+-        large_stack_worker_run(&gWorker, probe_callback, &ctx);
+-        assert(pthread_equal(ctx.seen_tid, main_tid) == 0);
+-        assert(ctx.stack_bytes >= kLargeStackDefaultBytes);
+-        assert(ctx.checksum == (0x56u + (0x12u << 8) + (0x34u << 16)));
+-        if (i == 0) {
+-            first_worker_tid = ctx.seen_tid;
+-        } else {
+-            assert(pthread_equal(ctx.seen_tid, first_worker_tid) != 0);
+-        }
+-    }
+-    std::printf("  [PASS] 100 calls reused 1 single worker pthread_t (stack >= %zu MiB)\n",
+-                kLargeStackDefaultBytes >> 20);
+ 
+-    // 2. Recursive invocation inside the worker runs inline with ZERO deadlock
++    // 1. 100 calls on a 1-worker 16 MiB pool reuse ONE single pthread_t.
+     {
++        X1ELargeStackWorkerPool single_pool(1u, kLargeStackDefaultBytes);
++        pthread_t first_worker_tid{};
++        for (int i = 0; i < 100; ++i) {
++            ProbeCtx ctx{};
++            single_pool.run_sync(probe_callback, &ctx);
++            assert(pthread_equal(ctx.seen_tid, main_tid) == 0);
++            assert(ctx.stack_bytes >= kLargeStackDefaultBytes);
++            assert(ctx.checksum == (0x56u + (0x34u << 8) + (0x12u << 16)));
++            if (i == 0) {
++                first_worker_tid = ctx.seen_tid;
++            } else {
++                assert(pthread_equal(ctx.seen_tid, first_worker_tid) != 0);
++            }
++        }
++        std::printf("  [PASS] 100 calls reused 1 single worker pthread_t (stack >= %zu MiB)\n",
++                    kLargeStackDefaultBytes >> 20);
++
++        // 2. Recursive invocation inside the worker runs inline with ZERO deadlock.
+         ProbeCtx rctx{};
+         rctx.max_depth = 5;
+-        large_stack_worker_run(&gWorker, recursive_callback, &rctx);
++        rctx.pool = &single_pool;
++        single_pool.run_sync(recursive_callback, &rctx);
+         assert(rctx.depth == 5);
+         assert(pthread_equal(rctx.seen_tid, first_worker_tid) != 0);
+         assert(pthread_equal(rctx.nested_tid, first_worker_tid) != 0);
++        std::printf("  [PASS] 5-level recursive invocation ran inline on worker with zero deadlock\n");
+     }
+-    std::printf("  [PASS] 5-level recursive invocation ran inline on worker with zero deadlock\n");
+ 
+-    // 3. Concurrent callers from 6 threads serialize cleanly onto the SAME 1 worker thread (TSan!)
++    // 3. Default 4-worker x 16 MiB pool handles 6 concurrent callers with <= 4 workers.
+     {
++        X1ELargeStackWorkerPool pool(4u, kLargeStackDefaultBytes);
+         constexpr int kCallers = 6;
+         std::atomic<int> counter{0};
+-        pthread_t callers[kCallers]{};
+-        MtArg args[kCallers];
++        std::mutex mu;
++        std::set<std::thread::id> worker_ids;
++        std::vector<std::thread> callers;
+         for (int i = 0; i < kCallers; ++i) {
+-            args[i] = MtArg{i, first_worker_tid, &counter};
+-            assert(pthread_create(&callers[i], nullptr, mt_caller, &args[i]) == 0);
+-        }
+-        for (int i = 0; i < kCallers; ++i) {
+-            assert(pthread_join(callers[i], nullptr) == 0);
++            callers.emplace_back([&]() {
++                for (int j = 0; j < 25; ++j) {
++                    MtWorkCtx wctx{&mu, &worker_ids, &counter};
++                    pool.run_sync(mt_work_cb, &wctx);
++                }
++            });
+         }
++        for (auto &t : callers) t.join();
+         assert(counter.load() == kCallers * 25);
++        assert(!worker_ids.empty() && worker_ids.size() <= 4u);
++        std::printf("  [PASS] 6 concurrent callers ran 150 jobs across %zu (<=4) workers\n",
++                    worker_ids.size());
++
++        // 4. Fork safety: child must run inline without deadlocking or joining stale parent tids.
++        const pid_t pid = ::fork();
++        assert(pid >= 0);
++        if (pid == 0) {
++            int ran = 0;
++            pool.run_sync([](void *p) { *static_cast<int *>(p) = 42; }, &ran);
++            _exit(ran == 42 ? 0 : 1);
++        }
++        int status = 0;
++        assert(::waitpid(pid, &status, 0) == pid);
++        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
++        std::printf("  [PASS] forked child ran inline with zero stale-pthread join/deadlock\n");
++    }
++
++    // 5. RAII DoneGuard exception safety: throwing inside job->fn MUST NOT deadlock caller,
++    //    must rethrow cleanly, and pool remains healthy for subsequent jobs.
++    {
++        X1ELargeStackWorkerPool pool(2u, kLargeStackDefaultBytes);
++        bool caught = false;
++        try {
++            pool.run_sync(
++                [](void *) { throw std::runtime_error("x1e_simulated_codegen_throw"); },
++                nullptr);
++        } catch (const std::runtime_error &e) {
++            caught = (std::strcmp(e.what(), "x1e_simulated_codegen_throw") == 0);
++        }
++        assert(caught);
++        int ok = 0;
++        pool.run_sync([](void *p) { *static_cast<int *>(p) = 777; }, &ok);
++        assert(ok == 777);
++        std::printf("  [PASS] RAII DoneGuard propagates exception without deadlock and keeps pool healthy\n");
++    }
++
++    // 6. Configurable idle-timeout worker reclamation (50 ms): idle worker exits, invokes
++    //    thread_local destructors (releasing TLS MTLCodeGenService + 16 MiB stack), drops
++    //    worker_count() to 0, and respawns cleanly on demand for the next request.
++    {
++        static std::atomic<int> tlsDtorCount{0};
++        struct TlsSentinel {
++            bool active = false;
++            ~TlsSentinel() {
++                if (active) tlsDtorCount.fetch_add(1, std::memory_order_acq_rel);
++            }
++        };
++        tlsDtorCount.store(0, std::memory_order_release);
++
++        X1ELargeStackWorkerPool pool(2u, kLargeStackDefaultBytes, /*idleTimeoutMs=*/50ULL);
++        ProbeCtx first{};
++        pool.run_sync(
++            [](void *raw) {
++                static thread_local TlsSentinel sentinel{};
++                sentinel.active = true;
++                probe_callback(raw);
++            },
++            &first);
++        assert(pthread_equal(first.seen_tid, main_tid) == 0);
++        assert(first.stack_bytes >= kLargeStackDefaultBytes);
++        assert(pool.worker_count() == 1u);
++
++        for (int waitedMs = 0; waitedMs < 2000; waitedMs += 10) {
++            if (pool.worker_count() == 0u && tlsDtorCount.load(std::memory_order_acquire) >= 1) {
++                break;
++            }
++            std::this_thread::sleep_for(std::chrono::milliseconds(10));
++        }
++        assert(pool.worker_count() == 0u);
++        assert(tlsDtorCount.load(std::memory_order_acquire) == 1);
++
++        ProbeCtx second{};
++        pool.run_sync(
++            [](void *raw) {
++                static thread_local TlsSentinel sentinel{};
++                sentinel.active = true;
++                probe_callback(raw);
++            },
++            &second);
++        assert(pthread_equal(second.seen_tid, main_tid) == 0);
++        assert(second.stack_bytes >= kLargeStackDefaultBytes);
++        assert(second.checksum == first.checksum);
++        assert(pool.worker_count() == 1u);
++        std::printf("  [PASS] 50ms idle timeout reclaimed worker + TLS dtor and respawned cleanly on demand\n");
+     }
+-    std::printf("  [PASS] 6 concurrent caller threads serialized cleanly onto 1 worker (150 calls)\n");
+ 
+-    // Cleanly stop detached worker before exit so ASan/LSan/TSan observe zero parked threads.
+-    large_stack_worker_shutdown_for_test(&gWorker);
+     std::printf("ALL test_large_stack_worker CHECKS PASSED!\n");
+     return 0;
+ }
+diff --git a/tools/stage4-native-metal/test_perf_helpers.cpp b/tools/stage4-native-metal/test_perf_helpers.cpp
+new file mode 100644
+index 0000000..78d1756
+--- /dev/null
++++ b/tools/stage4-native-metal/test_perf_helpers.cpp
+@@ -0,0 +1,335 @@
++// SPDX-License-Identifier: MIT
++// Host ASan/UBSan/TSan regression tests for X1EPerfHelpers.hpp:
++//   1. X1EBoundedLruCache (MSL RAM LRU): distinct-address equal-content keys,
++//      1000x repeated lookup stability, hot-item promotion, exact capacity-64 eviction,
++//      byte-cap eviction, concurrent threads, lock-free value destruction, and
++//      memory-pressure warn/critical trimming.
++//   2. X1ELargeStackWorkerPool: 16 temporary caller threads x 64 concurrent tasks
++//      creating thread_local resources inside the worker block (<= 4 created, 100%
++//      same-thread affinity, 0 caller-thread creations), plus inline nested fallback.
++#include "X1EPerfHelpers.hpp"
++
++#include <atomic>
++#include <cassert>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <memory>
++#include <mutex>
++#include <set>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace {
++
++std::string make_heap_key(uint32_t id) {
++    char buf[96];
++    std::snprintf(buf, sizeof(buf), "pack:msl_shader_cache_key_%08u_0123456789abcdef0123456789abcdef", id);
++    return std::string(buf);
++}
++
++void test_bounded_lru_distinct_keys_and_eviction() {
++    constexpr size_t kCap = 64u;
++    constexpr size_t kMaxBytes = 32u * 1024u * 1024u;
++    constexpr size_t kMaxSingle = 8u * 1024u * 1024u;
++    X1EBoundedLruCache<std::shared_ptr<const std::vector<uint8_t>>> cache(kCap, kMaxBytes, kMaxSingle);
++
++    const std::string hotKeyOrig = make_heap_key(0u);
++    auto hotVal = std::make_shared<std::vector<uint8_t>>(1024u, 0xABu);
++    cache.put(hotKeyOrig, hotVal, hotVal->size());
++    assert(cache.entry_count() == 1u);
++    assert(cache.order_size() == 1u);
++    assert(cache.total_bytes() == 1024u);
++
++    size_t distinctPtrSeen = 0u;
++    for (int i = 0; i < 1000; ++i) {
++        auto freshKey = std::make_unique<std::string>(make_heap_key(0u));
++        if (freshKey->data() != hotKeyOrig.data()) ++distinctPtrSeen;
++        std::shared_ptr<const std::vector<uint8_t>> out;
++        assert(cache.get(*freshKey, out));
++        assert(out && out->size() == 1024u && (*out)[0] == 0xABu);
++    }
++    assert(distinctPtrSeen == 1000u);
++    assert(cache.entry_count() == 1u);
++    assert(cache.order_size() == 1u);
++    assert(cache.total_bytes() == 1024u);
++    assert(cache.mru_key() == hotKeyOrig);
++
++    for (uint32_t i = 1u; i < kCap; ++i) {
++        auto v = std::make_shared<std::vector<uint8_t>>(1024u, static_cast<uint8_t>(i));
++        cache.put(make_heap_key(i), v, v->size());
++    }
++    assert(cache.entry_count() == kCap);
++    assert(cache.order_size() == kCap);
++    assert(cache.total_bytes() == kCap * 1024u);
++    assert(cache.lru_key() == make_heap_key(0u));
++    assert(cache.mru_key() == make_heap_key(63u));
++
++    {
++        auto freshHot = std::make_unique<std::string>(make_heap_key(0u));
++        assert(freshHot->data() != hotKeyOrig.data());
++        std::shared_ptr<const std::vector<uint8_t>> out;
++        assert(cache.get(*freshHot, out));
++        assert(out && (*out)[0] == 0xABu);
++    }
++    assert(cache.lru_key() == make_heap_key(1u));
++    assert(cache.mru_key() == make_heap_key(0u));
++
++    {
++        auto v64 = std::make_shared<std::vector<uint8_t>>(1024u, 64u);
++        cache.put(make_heap_key(64u), v64, v64->size());
++    }
++    assert(cache.entry_count() == kCap);
++    assert(cache.order_size() == kCap);
++    {
++        std::shared_ptr<const std::vector<uint8_t>> probe;
++        assert(!cache.get(make_heap_key(1u), probe));
++        assert(cache.get(make_heap_key(0u), probe) && probe && (*probe)[0] == 0xABu);
++        assert(cache.get(make_heap_key(64u), probe) && probe && (*probe)[0] == 64u);
++    }
++
++    {
++        auto updated = std::make_shared<std::vector<uint8_t>>(2048u, 0xCDu);
++        cache.put(make_heap_key(0u), updated, updated->size());
++        assert(cache.entry_count() == kCap);
++        assert(cache.order_size() == kCap);
++        assert(cache.total_bytes() == (kCap - 1u) * 1024u + 2048u);
++        assert(cache.mru_key() == make_heap_key(0u));
++    }
++
++    for (uint32_t j = 0u; j < 10u; ++j) {
++        for (int r = 0; r < 100; ++r) {
++            std::shared_ptr<const std::vector<uint8_t>> probe;
++            assert(cache.get(make_heap_key(0u), probe));
++        }
++        auto vj = std::make_shared<std::vector<uint8_t>>(1024u, static_cast<uint8_t>(65u + j));
++        cache.put(make_heap_key(65u + j), vj, vj->size());
++    }
++    assert(cache.entry_count() == kCap);
++    assert(cache.order_size() == kCap);
++    {
++        std::shared_ptr<const std::vector<uint8_t>> probe;
++        assert(cache.get(make_heap_key(0u), probe) && probe && (*probe)[0] == 0xCDu);
++        for (uint32_t evicted = 1u; evicted <= 11u; ++evicted) {
++            assert(!cache.get(make_heap_key(evicted), probe));
++        }
++        assert(cache.get(make_heap_key(12u), probe));
++    }
++}
++
++void test_bounded_lru_byte_cap_and_concurrent_threads() {
++    {
++        X1EBoundedLruCache<int> cache(64u, 1024u, 512u);
++        cache.put(make_heap_key(1u), 1, 600u);
++        assert(cache.entry_count() == 0u && cache.order_size() == 0u && cache.total_bytes() == 0u);
++        cache.put(make_heap_key(1u), 1, 0u);
++        assert(cache.entry_count() == 0u);
++        cache.put(make_heap_key(1u), 10, 400u);
++        cache.put(make_heap_key(2u), 20, 400u);
++        assert(cache.entry_count() == 2u && cache.total_bytes() == 800u);
++        int out = 0;
++        assert(cache.get(make_heap_key(1u), out) && out == 10);
++        cache.put(make_heap_key(3u), 30, 400u);
++        assert(cache.entry_count() == 2u && cache.order_size() == 2u && cache.total_bytes() == 800u);
++        assert(!cache.get(make_heap_key(2u), out));
++        assert(cache.get(make_heap_key(1u), out) && out == 10);
++        assert(cache.get(make_heap_key(3u), out) && out == 30);
++    }
++
++    {
++        struct TrackedVal {
++            X1EBoundedLruCache<TrackedVal> *owner = nullptr;
++            std::atomic<int> *dtorCount = nullptr;
++            TrackedVal() = default;
++            TrackedVal(X1EBoundedLruCache<TrackedVal> *o, std::atomic<int> *c)
++                : owner(o), dtorCount(c) {}
++            TrackedVal(const TrackedVal &other) : owner(other.owner), dtorCount(other.dtorCount) {}
++            TrackedVal(TrackedVal &&other) noexcept
++                : owner(other.owner), dtorCount(other.dtorCount) {
++                other.owner = nullptr;
++                other.dtorCount = nullptr;
++            }
++            TrackedVal &operator=(const TrackedVal &other) {
++                if (this != &other) {
++                    owner = other.owner;
++                    dtorCount = other.dtorCount;
++                }
++                return *this;
++            }
++            TrackedVal &operator=(TrackedVal &&other) noexcept {
++                if (this != &other) {
++                    owner = other.owner;
++                    dtorCount = other.dtorCount;
++                    other.owner = nullptr;
++                    other.dtorCount = nullptr;
++                }
++                return *this;
++            }
++            ~TrackedVal() {
++                if (owner && dtorCount) {
++                    (void)owner->entry_count();
++                    dtorCount->fetch_add(1, std::memory_order_relaxed);
++                }
++            }
++        };
++        std::atomic<int> dtors{0};
++        X1EBoundedLruCache<TrackedVal> cache(1u, 1024u, 512u);
++        cache.put("k1", TrackedVal(&cache, &dtors), 64u);
++        cache.put("k2", TrackedVal(&cache, &dtors), 64u);
++        assert(dtors.load() >= 1);
++        cache.put("k2", TrackedVal(&cache, &dtors), 64u);
++        assert(dtors.load() >= 2);
++    }
++
++    {
++        X1EBoundedLruCache<std::shared_ptr<const std::vector<uint8_t>>> cache(64u, 256u * 1024u, 4096u);
++        std::vector<std::thread> threads;
++        for (uint32_t t = 0u; t < 8u; ++t) {
++            threads.emplace_back([&cache, t]() {
++                for (uint32_t i = 0u; i < 500u; ++i) {
++                    const uint32_t id = (t * 19u + i) % 96u;
++                    const std::string k = make_heap_key(id);
++                    if ((i & 1u) == 0u) {
++                        auto v = std::make_shared<std::vector<uint8_t>>(1024u, static_cast<uint8_t>(id));
++                        cache.put(k, v, v->size());
++                    } else {
++                        std::shared_ptr<const std::vector<uint8_t>> out;
++                        if (cache.get(k, out)) {
++                            assert(out && out->size() == 1024u && (*out)[0] == static_cast<uint8_t>(id));
++                        }
++                    }
++                }
++            });
++        }
++        for (auto &th : threads) th.join();
++        assert(cache.entry_count() == cache.order_size());
++        assert(cache.entry_count() <= 64u);
++        assert(cache.total_bytes() <= 256u * 1024u);
++    }
++}
++
++void test_pool_worker_thread_local_bounded() {
++    X1ELargeStackWorkerPool pool(4u, 1u << 20);
++
++    struct FakeService {
++        std::thread::id creatorThread;
++        int id;
++    };
++    struct SharedState {
++        std::atomic<int> createCount{0};
++        std::atomic<int> completed{0};
++        std::atomic<int> wrongThreadAffinity{0};
++        std::atomic<int> createdOnCallerThread{0};
++        std::mutex mu;
++        std::set<std::thread::id> callerIds;
++        std::set<std::thread::id> workerIds;
++        std::vector<std::unique_ptr<FakeService>> services;
++    } state;
++
++    struct TaskCtx {
++        SharedState *st;
++        std::thread::id callerId;
++    };
++
++    auto taskFn = [](void *raw) {
++        auto *ctx = static_cast<TaskCtx *>(raw);
++        SharedState *st = ctx->st;
++        const std::thread::id self = std::this_thread::get_id();
++        static thread_local FakeService *tlFakeService = nullptr;
++        if (!tlFakeService) {
++            const int id = st->createCount.fetch_add(1, std::memory_order_relaxed) + 1;
++            if (self == ctx->callerId) {
++                st->createdOnCallerThread.fetch_add(1, std::memory_order_relaxed);
++            }
++            auto svc = std::make_unique<FakeService>(FakeService{self, id});
++            tlFakeService = svc.get();
++            std::lock_guard<std::mutex> lk(st->mu);
++            st->services.push_back(std::move(svc));
++            st->workerIds.insert(self);
++        }
++        if (tlFakeService->creatorThread != self) {
++            st->wrongThreadAffinity.fetch_add(1, std::memory_order_relaxed);
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        st->completed.fetch_add(1, std::memory_order_relaxed);
++    };
++
++    std::vector<std::thread> callers;
++    callers.reserve(16u);
++    for (int t = 0; t < 16; ++t) {
++        callers.emplace_back([&pool, &state, &taskFn]() {
++            const std::thread::id callerId = std::this_thread::get_id();
++            {
++                std::lock_guard<std::mutex> lk(state.mu);
++                state.callerIds.insert(callerId);
++            }
++            for (int i = 0; i < 4; ++i) {
++                TaskCtx ctx{&state, callerId};
++                pool.run_sync(taskFn, &ctx);
++            }
++        });
++    }
++    for (auto &th : callers) th.join();
++
++    assert(state.completed.load() == 64);
++    assert(state.createCount.load() >= 1 && state.createCount.load() <= 4);
++    assert(state.workerIds.size() <= 4u);
++    assert(state.wrongThreadAffinity.load() == 0);
++    assert(state.createdOnCallerThread.load() == 0);
++
++    struct NestedCtx {
++        X1ELargeStackWorkerPool *pool;
++        SharedState *st;
++        void (*fn)(void *);
++        std::thread::id outerWorker;
++        int innerRan;
++    } nested{&pool, &state, taskFn, {}, 0};
++    pool.run_sync(
++        [](void *raw) {
++            auto *n = static_cast<NestedCtx *>(raw);
++            n->outerWorker = std::this_thread::get_id();
++            assert(n->pool->is_worker_thread());
++            TaskCtx inner{n->st, std::thread::id{}};
++            n->pool->run_sync(n->fn, &inner);
++            assert(std::this_thread::get_id() == n->outerWorker);
++            n->innerRan = 1;
++        },
++        &nested);
++    assert(nested.innerRan == 1);
++    assert(state.completed.load() == 65);
++    assert(state.createCount.load() <= 4);
++}
++
++void test_bounded_lru_memory_pressure_trim_and_clear() {
++    X1EBoundedLruCache<int> cache(16u, 16384u, 4096u);
++    for (uint32_t i = 0u; i < 8u; ++i) {
++        cache.put(make_heap_key(i), static_cast<int>(i), 1024u);
++    }
++    assert(cache.entry_count() == 8u && cache.total_bytes() == 8192u);
++    const size_t warnEvicted = cache.trim_for_memory_pressure(false);
++    assert(warnEvicted == 4u);
++    assert(cache.entry_count() == 4u && cache.order_size() == 4u && cache.total_bytes() == 4096u);
++    int out = -1;
++    for (uint32_t i = 0u; i < 4u; ++i) assert(!cache.get(make_heap_key(i), out));
++    for (uint32_t i = 4u; i < 8u; ++i) assert(cache.get(make_heap_key(i), out) && out == static_cast<int>(i));
++    const size_t critEvicted = cache.trim_for_memory_pressure(true);
++    assert(critEvicted == 4u);
++    assert(cache.entry_count() == 0u && cache.order_size() == 0u && cache.total_bytes() == 0u);
++}
++
++} // namespace
++
++int main() {
++    test_bounded_lru_distinct_keys_and_eviction();
++    std::printf("  [PASS] 01_bounded_lru_distinct_keys_1000_lookups_cap64_eviction\n");
++    test_bounded_lru_byte_cap_and_concurrent_threads();
++    std::printf("  [PASS] 02_bounded_lru_byte_cap_lockfree_dtor_and_threads\n");
++    test_pool_worker_thread_local_bounded();
++    std::printf("  [PASS] 03_worker_pool_16_callers_64_tasks_thread_local_le_4\n");
++    test_bounded_lru_memory_pressure_trim_and_clear();
++    std::printf("  [PASS] 04_bounded_lru_memory_pressure_warn_and_critical\n");
++    std::printf("ALL PERF HELPERS TESTS PASSED!\n");
++    return 0;
++}
+diff --git a/tools/stage4-native-metal/test_sandbox_pack_and_ram_lru.py b/tools/stage4-native-metal/test_sandbox_pack_and_ram_lru.py
+new file mode 100644
+index 0000000..8511631
+--- /dev/null
++++ b/tools/stage4-native-metal/test_sandbox_pack_and_ram_lru.py
+@@ -0,0 +1,267 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: MIT
++"""Host ASan+UBSan(+TSan) verification for sandbox MetalPack Tier D fallback,
++read-only WindowServer air-v3 fallback, Seatbelt EPERM/EACCES single-probe
++caching, in-process AIR/MSL RAM LRU, and 4-worker large-stack pool."""
++
++import argparse
++import shutil
++import subprocess
++import tempfile
++from pathlib import Path
++
++
++def run(cmd: list[str], cwd: Path | None = None) -> str:
++    res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
++    if res.returncode != 0:
++        raise RuntimeError(
++            f"command failed ({res.returncode}): {' '.join(cmd)}\n"
++            f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
++        )
++    return res.stdout
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("native_metal_src", type=Path, help="Path to patched NativeMetal src root")
++    args = parser.parse_args()
++
++    tool_dir = Path(__file__).resolve().parent
++    src_root = args.native_metal_src.resolve()
++    sdk = run(["xcrun", "--sdk", "macosx", "--show-sdk-path"]).strip()
++    cxx_inc = Path(sdk) / "usr/include/c++/v1"
++    cxx_extra = ["-cxx-isystem", str(cxx_inc)] if cxx_inc.is_dir() else []
++
++    with tempfile.TemporaryDirectory(prefix="x1e_sandbox_pack_lru_") as td:
++        tmp = Path(td)
++        out_mm = tmp / "NativeAdrenoMetalV2.mm"
++        out_air = tmp / "air"
++
++        # 1. Stage frontend & AIR sources
++        run(["python3", str(tool_dir / "prepare-frontend.py"),
++             str(src_root / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"), str(out_mm)])
++        run(["python3", str(tool_dir / "prepare-air-sources.py"),
++             str(src_root / "cpp/air-to-nir/src"), str(out_air)])
++        shutil.copy2(tool_dir / "X1EAirDigest.hpp", out_air / "X1EAirDigest.hpp")
++
++        mm_text = out_mm.read_text(encoding="utf-8")
++        assert '#include "X1EPerfHelpers.hpp"' in mm_text
++        assert "X1ELargeStackWorkerPool(4u, 16u << 20)" in mm_text
++        assert "nm_v2_ws_shared_air_cache_dir(" in mm_text
++        assert 'if (errno == EPERM || errno == EACCES)' in mm_text
++        assert "nm_v2_msl_mem_cache_lookup(" in mm_text
++        assert 'nm_air_cache_load(":mem:"' in mm_text
++        assert "LargeStackWorker sLargeStackWorker" not in mm_text
++        print("  [PASS] 01_staged_frontend_and_air_cache_markers_verified")
++
++        # 2. Verify NativeMetal-depth-frontend.patch and photos/frontend.patch apply with 0 fuzz
++        run(["git", "apply", "--whitespace=nowarn", str(tool_dir / "NativeMetal-depth-frontend.patch")], cwd=tmp)
++        run(["git", "apply", "--check", str(tool_dir / "photos/frontend.patch")], cwd=tmp)
++        print("  [PASS] 02_depth_and_photos_frontend_patches_0_fuzz")
++
++        # 3. Compile & run test_cache_selector, test_perf_helpers, test_large_stack_worker (ASan+UBSan)
++        for name in ("test_cache_selector.cpp", "test_perf_helpers.cpp", "test_large_stack_worker.cpp"):
++            bin_path = tmp / name.replace(".cpp", "_asan")
++            run([
++                "xcrun", "clang++", "-std=c++20", "-O1", "-g",
++                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
++                "-isysroot", sdk, *cxx_extra,
++                f"-I{tool_dir}",
++                str(tool_dir / name),
++                "-lpthread", "-o", str(bin_path),
++            ])
++            print(run([str(bin_path)]).rstrip())
++
++        # 4. Run TSan on concurrent worker pool & bounded LRU tests
++        for name in ("test_perf_helpers.cpp", "test_large_stack_worker.cpp"):
++            bin_path = tmp / name.replace(".cpp", "_tsan")
++            run([
++                "xcrun", "clang++", "-std=c++20", "-O1", "-g",
++                "-fsanitize=thread",
++                "-isysroot", sdk, *cxx_extra,
++                f"-I{tool_dir}",
++                str(tool_dir / name),
++                "-lpthread", "-o", str(bin_path),
++            ])
++            run([str(bin_path)])
++        print("  [PASS] 03_tsan_perf_helpers_and_large_stack_worker")
++
++        # 5. Compile & run ASan+UBSan test against staged air_cache.cpp (":mem:" RAM LRU +
++        #    encode/decode blob RAM backfill + memory-pressure trim)
++        air_test = tmp / "test_air_mem_cache.cpp"
++        air_test.write_text(r"""
++#include "air_to_nir/air_cache_cabi.h"
++#include "air_to_nir/air_to_nir_cabi.h"
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++extern "C" {
++const char *nm_air_compiler_revision(void) { return "test-rev-1"; }
++uint32_t nm_air_compiler_chip_id(const NmAirCompiler *) { return NM_AIR_CHIP_ADRENO_740; }
++NmAirStatus nm_air_compile(NmAirCompiler *, const NmAirCompileRequest *, NmAirCompiledShader *) {
++    return NM_AIR_ERR_UNSUPPORTED_CHIP;
++}
++void nm_air_shader_free(NmAirCompiledShader *sh) {
++    if (!sh) return;
++    std::free(sh->ir3_bytes);
++    std::free(sh->disasm_utf8);
++    std::free(sh->nir_utf8);
++    std::free(sh->error_detail_utf8);
++    std::memset(sh, 0, sizeof(*sh));
++}
++}
++
++int main() {
++    NmAirCompiledShader sh{};
++    sh.reflection.stage = NM_AIR_STAGE_FRAGMENT;
++    sh.reflection.chip_id = NM_AIR_CHIP_ADRENO_740;
++    uint8_t ir3[64]{};
++    for (size_t i = 0; i < sizeof(ir3); ++i) ir3[i] = static_cast<uint8_t>(i ^ 0x5Au);
++    sh.ir3_bytes = ir3;
++    sh.ir3_byte_count = sizeof(ir3);
++    sh.reflection.binary_bytes = sizeof(ir3);
++    sh.reflection.sizedwords = sizeof(ir3) / 4u;
++
++    NmAirCacheKey key{};
++    std::memset(key.bytes, 0x3Cu, sizeof(key.bytes));
++    for (size_t i = 0; i < 32; ++i) std::snprintf(key.hex + i * 2, 3, "%02x", key.bytes[i]);
++
++    // 1. Cold ":mem:" lookup must miss.
++    NmAirCompiledShader out{};
++    assert(nm_air_cache_load(":mem:", NM_AIR_CHIP_ADRENO_740, &key, &out) == NM_AIR_CACHE_MISS);
++
++    // 2. Store into ":mem:" succeeds without touching disk and hits immediately on load.
++    assert(nm_air_cache_store(":mem:", &key, &sh) == NM_AIR_CACHE_STORED);
++    assert(nm_air_cache_load(":mem:", NM_AIR_CHIP_ADRENO_740, &key, &out) == NM_AIR_CACHE_HIT);
++    assert(out.ir3_byte_count == sizeof(ir3));
++    assert(std::memcmp(out.ir3_bytes, ir3, sizeof(ir3)) == 0);
++    nm_air_shader_free(&out);
++
++    // 3. Encode blob + decode_blob on a fresh key backfills ":mem:" RAM cache.
++    NmAirCacheKey key2{};
++    std::memset(key2.bytes, 0x7Eu, sizeof(key2.bytes));
++    for (size_t i = 0; i < 32; ++i) std::snprintf(key2.hex + i * 2, 3, "%02x", key2.bytes[i]);
++    uint8_t *blob = nullptr;
++    size_t blob_sz = 0;
++    assert(nm_air_cache_encode_blob(&key2, &sh, &blob, &blob_sz) == NM_AIR_CACHE_STORED);
++    assert(blob && blob_sz >= 128);
++    assert(nm_air_cache_load(":mem:", NM_AIR_CHIP_ADRENO_740, &key2, &out) == NM_AIR_CACHE_MISS);
++    assert(nm_air_cache_decode_blob(blob, blob_sz, NM_AIR_CHIP_ADRENO_740, &key2, &out) == NM_AIR_CACHE_HIT);
++    nm_air_shader_free(&out);
++    free(blob);
++    // Subsequent ":mem:" lookup hits RAM directly with 0 disk/pack reads.
++    assert(nm_air_cache_load(":mem:", NM_AIR_CHIP_ADRENO_740, &key2, &out) == NM_AIR_CACHE_HIT);
++    assert(out.ir3_byte_count == sizeof(ir3));
++    nm_air_shader_free(&out);
++
++    std::printf("  [PASS] 04_air_mem_cache_store_load_and_blob_backfill_asan_ubsan\n");
++    return 0;
++}
++""", encoding="utf-8")
++
++        air_bin = tmp / "test_air_mem_cache"
++        run([
++            "xcrun", "clang++", "-std=c++20", "-O1", "-g",
++            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
++            "-isysroot", sdk, *cxx_extra,
++            f"-I{out_air}",
++            f"-I{src_root / 'cpp/air-to-nir/include'}",
++            f"-I{src_root / 'cpp/air-to-nir/src'}",
++            str(out_air / "air_cache.cpp"),
++            str(out_air / "mtlb_parser.cpp"),
++            str(air_test),
++            "-o", str(air_bin),
++        ])
++        print(run([str(air_bin)]).rstrip())
++
++        # 6. Verify ObjC++ ARC MSL RAM LRU & Seatbelt single-probe EPERM/EACCES caching
++        objc_test = tmp / "test_msl_lru_and_seatbelt_cache.mm"
++        objc_test.write_text(r"""
++#import <Foundation/Foundation.h>
++#include "X1EPerfHelpers.hpp"
++#include <atomic>
++#include <cassert>
++#include <cerrno>
++#include <cstdio>
++
++namespace {
++
++// Mirrors nm_v2_system_air_cache_dir / nm_v2_ws_shared_air_cache_dir state machine.
++const char *probe_ro_dir(std::atomic<int> &state, int &access_calls, int simulated_errno) {
++    const int cur = state.load(std::memory_order_acquire);
++    if (cur == 1) return "/ro/cache/air-v3";
++    if (cur == -1) return nullptr;
++    ++access_calls;
++    if (simulated_errno == 0) {
++        state.store(1, std::memory_order_release);
++        return "/ro/cache/air-v3";
++    }
++    if (simulated_errno == EPERM || simulated_errno == EACCES) {
++        state.store(-1, std::memory_order_release);
++    }
++    return nullptr;
++}
++
++} // namespace
++
++int main() {
++    @autoreleasepool {
++        // 1. ObjC ARC NSData* LRU cache holds immutable copies and evicts safely outside lock.
++        X1EBoundedLruCache<NSData *> cache(2u, 4096u, 2048u);
++        uint8_t bytesA[8] = {'M', 'T', 'L', 'B', 1, 2, 3, 4};
++        NSMutableData *mut = [NSMutableData dataWithBytes:bytesA length:sizeof(bytesA)];
++        NSData *imm = [mut copy];
++        cache.put("pack:aaa", imm, (size_t)imm.length);
++        // Mutating original buffer must not corrupt cached immutable NSData.
++        static_cast<uint8_t *>(mut.mutableBytes)[4] = 0xFFu;
++        NSData *hit = nil;
++        assert(cache.get("pack:aaa", hit) && hit != nil && hit.length == 8u);
++        assert(static_cast<const uint8_t *>(hit.bytes)[4] == 1u);
++
++        // 2. Seatbelt EPERM/EACCES is cached on first probe (zero repeated access() spam).
++        std::atomic<int> st_eperm{0};
++        int calls = 0;
++        for (int i = 0; i < 100; ++i) {
++            assert(probe_ro_dir(st_eperm, calls, EPERM) == nullptr);
++        }
++        assert(calls == 1);
++
++        std::atomic<int> st_eacces{0};
++        calls = 0;
++        for (int i = 0; i < 100; ++i) {
++            assert(probe_ro_dir(st_eacces, calls, EACCES) == nullptr);
++        }
++        assert(calls == 1);
++
++        // Transient ENOENT is NOT permanently poisoned: retries until directory appears.
++        std::atomic<int> st_enoent{0};
++        calls = 0;
++        assert(probe_ro_dir(st_enoent, calls, ENOENT) == nullptr);
++        assert(probe_ro_dir(st_enoent, calls, 0) != nullptr);
++        assert(probe_ro_dir(st_enoent, calls, EPERM) != nullptr); // cached available
++        assert(calls == 2);
++    }
++    std::printf("  [PASS] 05_objc_arc_msl_lru_and_seatbelt_eperm_caching_asan_ubsan\n");
++    return 0;
++}
++""", encoding="utf-8")
++
++        objc_bin = tmp / "test_msl_lru_and_seatbelt_cache"
++        run([
++            "xcrun", "clang++", "-std=c++20", "-O1", "-g", "-fobjc-arc",
++            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
++            "-isysroot", sdk, *cxx_extra,
++            f"-I{tool_dir}",
++            str(objc_test),
++            "-framework", "Foundation", "-o", str(objc_bin),
++        ])
++        print(run([str(objc_bin)]).rstrip())
++
++    print("ALL SANDBOX PACK TIER D & RAM LRU CHECKS PASSED!")
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.39.5 (Apple Git-154)
+

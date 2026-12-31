@@ -1,0 +1,311 @@
+From 850f92c4fe9af10bd590013c511aeeeb5f7001b9 Mon Sep 17 00:00:00 2001
+From: yy <yy@Mi-MacBook-Pro.local>
+Date: Thu, 31 Dec 2026 17:08:02 +0800
+Subject: [PATCH 8/9] =?UTF-8?q?stage1-kc:=20=E6=8C=89=E5=86=85=E5=AE=B9?=
+ =?UTF-8?q?=E9=87=8D=E7=AE=97=20com.x1e.*=20kext=20=E7=9A=84=20LC=5FUUID?=
+ =?UTF-8?q?=20=E4=BF=AE=E5=A4=8D=20os=5Flog=20=E8=A7=A3=E7=A0=81=E5=A4=B1?=
+ =?UTF-8?q?=E9=85=8D?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ tools/stage1-kc/build-kc-x1e.sh             |   2 +
+ tools/stage1-kc/kc_rehash_x1e_uuids.py      | 142 ++++++++++++++++++++
+ tools/stage1-kc/test_kc_rehash_x1e_uuids.py | 124 +++++++++++++++++
+ 3 files changed, 268 insertions(+)
+
+diff --git a/tools/stage1-kc/build-kc-x1e.sh b/tools/stage1-kc/build-kc-x1e.sh
+index 6ff37e9..9ebb3eb 100755
+--- a/tools/stage1-kc/build-kc-x1e.sh
++++ b/tools/stage1-kc/build-kc-x1e.sh
+@@ -1229,6 +1229,8 @@ if [[ "$DARWIN_VERSION" == 27.3.0 ]] && grep -Eq ': [1-9][0-9]* problem slots' "
+ fi
+ # DarwinBoot 要求 KC 顶层与 com.apple.kernel 成员的 cpusubtype 完全相同（1.3 首测 Load Error 的原因）
+ python3 "$ROOT/tools/stage1-kc/kc_fix_subtype.py" "$KC_OUT"
++# 为 com.x1e.* 原生 kext 按内容重算 LC_UUID，防止 macOS logd 复用 /var/db/uuidtext/ 旧格式串缓存导致 decode mismatch
++python3 "$ROOT/tools/stage1-kc/kc_rehash_x1e_uuids.py" "$KC_OUT"
+ ls -lh "$KC_OUT"
+ 
+ # Stage 5 W4: WCN7850 firmware travels as the DarwinBoot addon (<kernel>.gpuaddon + /chosen/memory-map/GpuAddon).
+diff --git a/tools/stage1-kc/kc_rehash_x1e_uuids.py b/tools/stage1-kc/kc_rehash_x1e_uuids.py
+new file mode 100644
+index 0000000..a7f2b36
+--- /dev/null
++++ b/tools/stage1-kc/kc_rehash_x1e_uuids.py
+@@ -0,0 +1,142 @@
++#!/usr/bin/env python3
++"""Recompute LC_UUID for com.x1e.* MH_FILESET members from their section contents.
++
++Why this exists:
++macOS logd caches os_log / IOLog format strings under /var/db/uuidtext/<AA>/<UUID> keyed strictly
++by each kext's LC_UUID. When native X1E kexts keep a static LC_UUID across rebuilds (derived only
++from the bundle identifier), any code or __cstring shift causes /usr/bin/log to decode new log
++entries against the stale format-string table, producing `<compose failure [UUID]>` and
++`decode: mismatch` lines.
++
++This tool hashes each com.x1e.* member's non-__LINKEDIT LC_SEGMENT_64 payloads (plus bundle name
++and segment layout) and rewrites only its 16-byte LC_UUID payload to a deterministic UUIDv5.
++Apple kexts and com.apple.kernel are never touched. Idempotent.
++
++Usage: kc_rehash_x1e_uuids.py <kc.macho>
++"""
++import hashlib
++import struct
++import sys
++import uuid
++from pathlib import Path
++
++MH_MAGIC_64 = 0xFEEDFACF
++CPU_TYPE_ARM64 = 0x0100000C
++MH_FILESET = 12
++LC_SEGMENT_64 = 0x19
++LC_UUID = 0x1B
++LC_FILESET_ENTRY = 0x80000035
++TARGET_PREFIX = "com.x1e."
++
++
++def iter_fileset_entries(data: bytes):
++    ncmds, sizeofcmds = struct.unpack_from("<II", data, 16)
++    off, end = 32, 32 + sizeofcmds
++    if end > len(data):
++        raise ValueError("top-level load commands exceed file size")
++    for _ in range(ncmds):
++        if off + 8 > end:
++            raise ValueError("truncated top-level load command")
++        cmd, cmdsize = struct.unpack_from("<II", data, off)
++        if cmdsize < 8 or off + cmdsize > end:
++            raise ValueError(f"invalid top-level cmdsize={cmdsize} at {off:#x}")
++        if cmd == LC_FILESET_ENTRY:
++            if cmdsize < 32:
++                raise ValueError(f"truncated LC_FILESET_ENTRY at {off:#x}")
++            _vmaddr, fileoff, name_off = struct.unpack_from("<QQI", data, off + 8)
++            raw_name = data[off + name_off : off + cmdsize].split(b"\0", 1)[0]
++            yield raw_name.decode("utf-8", errors="strict"), fileoff
++        off += cmdsize
++
++
++def compute_member_uuid(data: bytes, name: str, fileoff: int):
++    if fileoff + 32 > len(data):
++        raise ValueError(f"{name}: member header out of bounds")
++    magic, cputype, _cpusubtype, _filetype, ncmds, sizeofcmds, _flags, _reserved = struct.unpack_from(
++        "<8I", data, fileoff
++    )
++    if magic != MH_MAGIC_64 or cputype != CPU_TYPE_ARM64:
++        raise ValueError(f"{name}: not an arm64 Mach-O header")
++    off, end = fileoff + 32, fileoff + 32 + sizeofcmds
++    if end > len(data):
++        raise ValueError(f"{name}: load commands exceed file size")
++
++    hasher = hashlib.sha256()
++    hasher.update(name.encode("utf-8"))
++    hasher.update(b"\0")
++    uuid_off = None
++
++    for _ in range(ncmds):
++        if off + 8 > end:
++            raise ValueError(f"{name}: truncated load command")
++        cmd, cmdsize = struct.unpack_from("<II", data, off)
++        if cmdsize < 8 or off + cmdsize > end:
++            raise ValueError(f"{name}: invalid cmdsize={cmdsize} at {off:#x}")
++        if cmd == LC_UUID:
++            if cmdsize != 24:
++                raise ValueError(f"{name}: unexpected LC_UUID size={cmdsize}")
++            uuid_off = off + 8
++        elif cmd == LC_SEGMENT_64:
++            if cmdsize < 72:
++                raise ValueError(f"{name}: truncated LC_SEGMENT_64")
++            segname_raw = data[off + 8 : off + 24].split(b"\0", 1)[0]
++            vmaddr, vmsize, seg_fileoff, seg_filesize = struct.unpack_from("<4Q", data, off + 24)
++            if segname_raw != b"__LINKEDIT" and seg_filesize > 0:
++                if seg_fileoff + seg_filesize > len(data):
++                    raise ValueError(f"{name}: segment {segname_raw!r} exceeds file size")
++                hasher.update(segname_raw)
++                hasher.update(struct.pack("<QQQ", vmaddr, vmsize, seg_filesize))
++                hasher.update(data[seg_fileoff : seg_fileoff + seg_filesize])
++        off += cmdsize
++
++    if uuid_off is None:
++        return None, None
++    new_uuid = uuid.uuid5(uuid.NAMESPACE_OID, f"com.x1e.kc-member:{name}:{hasher.hexdigest()}")
++    return uuid_off, new_uuid
++
++
++def rehash_kc_bytes(data: bytearray, prefix: str = TARGET_PREFIX):
++    if len(data) < 32:
++        raise ValueError("file too small to be MH_FILESET")
++    magic, cputype, _cpusubtype, filetype = struct.unpack_from("<4I", data, 0)
++    if magic != MH_MAGIC_64 or cputype != CPU_TYPE_ARM64 or filetype != MH_FILESET:
++        raise ValueError("not an arm64 MH_FILESET")
++
++    changed = []
++    unchanged = 0
++    skipped_no_uuid = []
++    for name, fileoff in iter_fileset_entries(data):
++        if not name.startswith(prefix):
++            continue
++        uuid_off, new_uuid = compute_member_uuid(data, name, fileoff)
++        if uuid_off is None:
++            skipped_no_uuid.append(name)
++            continue
++        old_bytes = bytes(data[uuid_off : uuid_off + 16])
++        if old_bytes == new_uuid.bytes:
++            unchanged += 1
++            continue
++        data[uuid_off : uuid_off + 16] = new_uuid.bytes
++        changed.append((name, str(uuid.UUID(bytes=old_bytes)).upper(), str(new_uuid).upper()))
++    return changed, unchanged, skipped_no_uuid
++
++
++def main() -> None:
++    if len(sys.argv) != 2:
++        sys.exit(__doc__)
++    path = Path(sys.argv[1])
++    data = bytearray(path.read_bytes())
++    changed, unchanged, skipped = rehash_kc_bytes(data)
++    if skipped:
++        print(f"kc_rehash_x1e_uuids: skipped {len(skipped)} member(s) without LC_UUID: {', '.join(skipped)}")
++    if not changed:
++        print(f"kc_rehash_x1e_uuids: {unchanged} com.x1e.* UUID(s) already up to date")
++        return
++    path.write_bytes(data)
++    for name, old_u, new_u in changed:
++        print(f"kc_rehash_x1e_uuids: {name}: {old_u} -> {new_u}")
++    print(f"kc_rehash_x1e_uuids: updated {len(changed)} com.x1e.* UUID(s), {unchanged} unchanged")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/stage1-kc/test_kc_rehash_x1e_uuids.py b/tools/stage1-kc/test_kc_rehash_x1e_uuids.py
+new file mode 100644
+index 0000000..3b33fdc
+--- /dev/null
++++ b/tools/stage1-kc/test_kc_rehash_x1e_uuids.py
+@@ -0,0 +1,124 @@
++#!/usr/bin/env python3
++"""Host unit tests for kc_rehash_x1e_uuids.py."""
++import struct
++import uuid
++
++from kc_rehash_x1e_uuids import (
++    CPU_TYPE_ARM64,
++    LC_FILESET_ENTRY,
++    LC_SEGMENT_64,
++    LC_UUID,
++    MH_FILESET,
++    MH_MAGIC_64,
++    rehash_kc_bytes,
++)
++
++
++def _pad8(b: bytes) -> bytes:
++    rem = len(b) % 8
++    return b + (b"\0" * (8 - rem) if rem else b"")
++
++
++def _build_synthetic_fileset(members):
++    """Build a minimal arm64 MH_FILESET with members = [(name, init_uuid, text_bytes), ...]."""
++    top_cmds = bytearray()
++    entries_meta = []
++    # Reserve placeholder offsets
++    for name, _u, _t in members:
++        name_b = _pad8(name.encode("utf-8") + b"\0")
++        cmdsize = 32 + len(name_b)
++        entries_meta.append((name, name_b, cmdsize))
++        top_cmds += struct.pack("<IIQQII", LC_FILESET_ENTRY, cmdsize, 0, 0, 32, 0) + name_b
++
++    buf = bytearray(32) + top_cmds
++    member_offsets = []
++    text_offsets = {}
++    uuid_offsets = {}
++
++    for name, init_uuid, text_bytes in members:
++        while len(buf) % 8:
++            buf.append(0)
++        m_off = len(buf)
++        member_offsets.append(m_off)
++        seg_off_placeholder = m_off + 32 + 24
++        t_off = m_off + 32 + 24 + 72
++        text_offsets[name] = t_off
++        uuid_offsets[name] = m_off + 32 + 8
++
++        m_hdr = struct.pack("<8I", MH_MAGIC_64, CPU_TYPE_ARM64, 0x80000002, 11, 2, 24 + 72, 0, 0)
++        u_cmd = struct.pack("<II", LC_UUID, 24) + init_uuid.bytes
++        seg_cmd = struct.pack(
++            "<II16s4Q4I",
++            LC_SEGMENT_64,
++            72,
++            b"__TEXT".ljust(16, b"\0"),
++            0xFFFF0000,
++            len(text_bytes),
++            t_off,
++            len(text_bytes),
++            5,
++            5,
++            0,
++            0,
++        )
++        assert len(buf) + len(m_hdr) + len(u_cmd) == seg_off_placeholder
++        buf += m_hdr + u_cmd + seg_cmd + text_bytes
++
++    # Fill top-level header and LC_FILESET_ENTRY fileoffs
++    struct.pack_into("<8I", buf, 0, MH_MAGIC_64, CPU_TYPE_ARM64, 0x80000002, MH_FILESET, len(members), len(top_cmds), 0, 0)
++    off = 32
++    for (_name, _nb, cmdsize), m_off in zip(entries_meta, member_offsets):
++        struct.pack_into("<Q", buf, off + 16, m_off)
++        off += cmdsize
++
++    return buf, uuid_offsets, text_offsets
++
++
++def test_rehash_only_updates_x1e_and_is_idempotent():
++    apple_k_uuid = uuid.UUID("11111111-1111-4111-8111-111111111111")
++    apple_d_uuid = uuid.UUID("22222222-2222-4222-8222-222222222222")
++    x1e_a_uuid = uuid.UUID("33333333-3333-5333-8333-333333333333")
++    x1e_b_uuid = uuid.UUID("44444444-4444-5444-8444-444444444444")
++
++    data, uoffs, toffs = _build_synthetic_fileset([
++        ("com.apple.kernel", apple_k_uuid, b"kernel-text-v1\0\0"),
++        ("com.apple.driver.Foo", apple_d_uuid, b"apple-kext-v1\0\0\0"),
++        ("com.x1e.driver.Bar", x1e_a_uuid, b"x1e-bar-v1\0\0\0\0\0\0"),
++        ("com.x1e.driver.Baz", x1e_b_uuid, b"x1e-baz-v1\0\0\0\0\0\0"),
++    ])
++
++    changed, unchanged, skipped = rehash_kc_bytes(data)
++    assert not skipped
++    assert unchanged == 0
++    assert {name for name, _, _ in changed} == {"com.x1e.driver.Bar", "com.x1e.driver.Baz"}
++
++    # Apple members untouched
++    assert uuid.UUID(bytes=bytes(data[uoffs["com.apple.kernel"] : uoffs["com.apple.kernel"] + 16])) == apple_k_uuid
++    assert uuid.UUID(bytes=bytes(data[uoffs["com.apple.driver.Foo"] : uoffs["com.apple.driver.Foo"] + 16])) == apple_d_uuid
++
++    bar_u1 = uuid.UUID(bytes=bytes(data[uoffs["com.x1e.driver.Bar"] : uoffs["com.x1e.driver.Bar"] + 16]))
++    baz_u1 = uuid.UUID(bytes=bytes(data[uoffs["com.x1e.driver.Baz"] : uoffs["com.x1e.driver.Baz"] + 16]))
++    assert bar_u1 != x1e_a_uuid
++    assert baz_u1 != x1e_b_uuid
++    assert bar_u1.version == 5
++    assert baz_u1.version == 5
++
++    # Idempotent
++    changed2, unchanged2, _ = rehash_kc_bytes(data)
++    assert changed2 == []
++    assert unchanged2 == 2
++
++    # Mutate 1 byte of Bar -> only Bar's UUID changes
++    data[toffs["com.x1e.driver.Bar"]] ^= 0x01
++    changed3, unchanged3, _ = rehash_kc_bytes(data)
++    assert [name for name, _, _ in changed3] == ["com.x1e.driver.Bar"]
++    assert unchanged3 == 1
++    bar_u2 = uuid.UUID(bytes=bytes(data[uoffs["com.x1e.driver.Bar"] : uoffs["com.x1e.driver.Bar"] + 16]))
++    baz_u2 = uuid.UUID(bytes=bytes(data[uoffs["com.x1e.driver.Baz"] : uoffs["com.x1e.driver.Baz"] + 16]))
++    assert bar_u2 != bar_u1
++    assert baz_u2 == baz_u1
++
++
++if __name__ == "__main__":
++    test_rehash_only_updates_x1e_and_is_idempotent()
++    print("[OK] test_kc_rehash_x1e_uuids passed")
+-- 
+2.39.5 (Apple Git-154)
+

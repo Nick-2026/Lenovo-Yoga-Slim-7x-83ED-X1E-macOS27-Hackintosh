@@ -1,0 +1,35 @@
+From 4161c8d2499a6154e2f9d6180dc20869823e871b Mon Sep 17 00:00:00 2001
+From: yy <yy@Mi-MacBook-Pro.local>
+Date: Thu, 31 Dec 2026 16:42:55 +0800
+Subject: [PATCH 7/9] =?UTF-8?q?fix(gpu):=20=E7=A7=BB=E9=99=A4=20clientMemo?=
+ =?UTF-8?q?ryForType=20=E9=87=8D=E5=A4=8D=E7=9A=84=E7=AC=AC=E4=BA=8C?=
+ =?UTF-8?q?=E6=AC=A1=20IORWLockRead(fGate)=20=E4=BB=A5=E4=BF=AE=E5=A4=8D?=
+ =?UTF-8?q?=20rwlock=5Fcount=3D1=20panic?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ tools/stage1-kc/native-gpu/X1EAdrenoService.cpp | 6 ------
+ 1 file changed, 6 deletions(-)
+
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+index 678ba05..b6ca09e 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+@@ -1376,12 +1376,6 @@ IOReturn NativeAdrenoUserClient::clientMemoryForType(UInt32 type, IOOptionBits *
+         return kIOReturnSuccess;
+     }
+ 
+-    if (!fGate) return kIOReturnNotReady;
+-    IORWLockRead(fGate);
+-    if (fClosing) {
+-        IORWLockUnlock(fGate);
+-        return kIOReturnNotOpen;
+-    }
+     if (!fLock || !fBos) {
+         IORWLockUnlock(fGate);
+         return kIOReturnNotOpen;
+-- 
+2.39.5 (Apple Git-154)
+

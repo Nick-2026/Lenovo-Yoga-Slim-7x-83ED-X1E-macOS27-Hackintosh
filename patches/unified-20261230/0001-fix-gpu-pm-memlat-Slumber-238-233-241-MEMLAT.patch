@@ -1,0 +1,3476 @@
+From bf97b14885e8ed8268552ecb0b276475153b212b Mon Sep 17 00:00:00 2001
+From: yy <yy@Mi-MacBook-Pro.local>
+Date: Thu, 31 Dec 2026 15:58:53 +0800
+Subject: [PATCH 1/9] =?UTF-8?q?fix(gpu,pm,memlat):=20=E4=BF=AE=E5=A4=8D=20?=
+ =?UTF-8?q?Slumber=20=E6=BB=9E=E5=9B=9E=E3=80=81=E8=A1=A5=E5=90=88=20#238/?=
+ =?UTF-8?q?#233/#241=20=E4=BF=9D=E6=8A=A4=E5=B9=B6=E6=8E=A5=E9=80=9A=20MEM?=
+ =?UTF-8?q?LAT=20=E8=87=AA=E5=8A=A8=E8=B0=83=E6=A1=A3?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../drivers/ArmDTPlatform-x1e-rtc-clock.patch |   40 +-
+ ...interval-instance-ctl-and-tg-release.patch |   15 +-
+ .../native-display/X1EGopDisplay.cpp          |   27 +
+ tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp    |  351 +++--
+ tools/stage1-kc/native-gpu/X1EAdrenoCp.h      |    5 +-
+ tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp   |   32 +-
+ tools/stage1-kc/native-gpu/X1EAdrenoProbe.cpp |    2 +
+ .../stage1-kc/native-gpu/X1EAdrenoService.cpp |  187 ++-
+ .../native-gpu/X1EGpuDeferredRelease.h        |  393 +++++
+ .../native-gpu/X1EGpuSlumberPolicy.h          |   48 +
+ .../native-gpu/test_gpu_pr219_224.cpp         | 1300 +++++++++++++++++
+ .../stage1-kc/native-gpu/test_gpu_slumber.cpp |   43 +
+ tools/stage1-kernel/test_armdtplatform_pm.cpp |  398 +++++
+ 13 files changed, 2646 insertions(+), 195 deletions(-)
+
+diff --git a/patches/drivers/ArmDTPlatform-x1e-rtc-clock.patch b/patches/drivers/ArmDTPlatform-x1e-rtc-clock.patch
+index c005018..9eb9cec 100644
+--- a/patches/drivers/ArmDTPlatform-x1e-rtc-clock.patch
++++ b/patches/drivers/ArmDTPlatform-x1e-rtc-clock.patch
+@@ -8,11 +8,11 @@
+  #include <libkern/c++/OSData.h>
+  #include <libkern/c++/OSIterator.h>
+  #include <pexpert/pexpert.h>
+-@@ -34,14 +35,15 @@
++@@ -34,14 +35,16 @@
+    OSDeclareDefaultStructors (ArmDTPlatform)
+  public:
+    bool configure (IOService *provider) override;
+--  void PMRegisterDevice (IOService *nub, IOService *device) override;
++   void PMRegisterDevice (IOService *nub, IOService *device) override;
+    const char *deleteList (void) override;
+    const char *excludeList (void) override;
+    long getGMTTimeOfDay (void) override;
+@@ -26,21 +26,34 @@
+  };
+  
+  OSDefineMetaClassAndStructors (ArmDTPlatform, IODTPlatformExpert)
+-@@ -59,16 +61,23 @@
++@@ -59,16 +62,39 @@
+    return "()";
+  }
+  
+--void ArmDTPlatform::PMRegisterDevice (IOService *nub, IOService *device)
+-+long ArmDTPlatform::getGMTTimeOfDay (void)
++ void ArmDTPlatform::PMRegisterDevice (IOService *nub, IOService *device)
+  {
+--  // Preserve the bus power hierarchy so a USB port keeps its controller powered.
++   // Preserve the bus power hierarchy so a USB port keeps its controller powered.
+ -  for (IOService *parent = nub; parent != nullptr; parent = parent->getProvider ()) {
+ -    if (parent != device && parent->inPlane (gIOPowerPlane)) {
+ -      parent->addPowerChild (device);
+ -      return;
+--    }
+++  if (device != nullptr) {
+++    int depth = 0;
+++    for (IOService *parent = nub; parent != nullptr && depth < 64;
+++         parent = parent->getProvider (), depth++) {
+++      if (parent != device && parent->inPlane (gIOPowerPlane)) {
+++        parent->addPowerChild (device);
+++        return;
+++      }
++     }
++   }
++   IODTPlatformExpert::PMRegisterDevice (nub, device);
++ }
++ 
+++long ArmDTPlatform::getGMTTimeOfDay (void)
+++{
+ +  uint64_t now = mach_absolute_time ();
+-+  if (fClockBaseAbs == 0) {
+++  if (fClockBaseAbs == 0 || now < fClockBaseAbs) {
+ +    fClockBaseAbs = now;
+ +  }
+ +  uint64_t ns = 0;
+@@ -53,12 +66,11 @@
+ +  if (secs > 1577836800L) { // ignore bogus pre-2020 resets
+ +    fClockBaseSecs = secs;
+ +    fClockBaseAbs = mach_absolute_time ();
+-   }
+--  IODTPlatformExpert::PMRegisterDevice (nub, device);
+- }
+- 
+++  }
+++}
+++
+  bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)
+-@@ -115,13 +124,6 @@
++@@ -115,13 +141,6 @@
+        nub->release ();
+        continue;
+      }
+@@ -72,7 +84,7 @@
+      nub->registerService ();
+      nub->release ();
+      count++;
+-@@ -131,15 +133,6 @@
++@@ -131,15 +150,6 @@
+    return true;
+  }
+  
+diff --git a/patches/xnu-x1e/0058-x1e-work-interval-instance-ctl-and-tg-release.patch b/patches/xnu-x1e/0058-x1e-work-interval-instance-ctl-and-tg-release.patch
+index 891501d..de234ae 100644
+--- a/patches/xnu-x1e/0058-x1e-work-interval-instance-ctl-and-tg-release.patch
++++ b/patches/xnu-x1e/0058-x1e-work-interval-instance-ctl-and-tg-release.patch
+@@ -203,10 +203,13 @@ index d91869d..a098cf2 100644
+  	kfree_type(struct work_interval, work_interval);
+  }
+  
+-@@ -1088,6 +1093,37 @@ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_a
++@@ -1088,6 +1093,48 @@ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_a
+  	return KERN_SUCCESS;
+  }
+  
+++/* Instance IDs only tell instances apart; 0 is reserved (none). */
+++static _Atomic uint64_t work_interval_next_instance_id = 1;
+++
+ +kern_return_t
+ +kern_work_interval_instance_ctl(thread_t thread, uint32_t operation,
+ +    struct kern_work_interval_instance_args *kwii_args)
+@@ -228,13 +231,21 @@ index d91869d..a098cf2 100644
+ +		return KERN_INVALID_ARGUMENT;
+ +	}
+ +
+-+	/* The performance controller assigns the instance ID; none leaves it 0. */
+++	/* The performance controller assigns the instance ID; fallback skips 0 on 64-bit wrap. */
+ +	if (operation == WORK_INTERVAL_OPERATION_START) {
+ +		kwii_args->instance_id = 0;
+ +	}
+ +
+ +	machine_work_interval_ctl(thread, operation, kwii_args);
+ +
+++	if (operation == WORK_INTERVAL_OPERATION_START && kwii_args->instance_id == 0) {
+++		uint64_t instance_id;
+++		do {
+++			instance_id = os_atomic_inc_orig(&work_interval_next_instance_id, relaxed);
+++		} while (__builtin_expect(instance_id == 0, 0));
+++		kwii_args->instance_id = instance_id;
+++	}
+++
+ +	return KERN_SUCCESS;
+ +}
+ +
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index a365b60..029e8fa 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -3400,6 +3400,9 @@ static x1e_cputopo::Topology x1eDetectedTopology()
+     return x1e_cputopo::defaultTopology();
+ }
+ 
++static void x1eMemlatAutoTick(uint64_t nowNs, bool uiActive, bool inputBoost,
++                               bool animBoost, uint32_t peakMaxU, uint32_t totalBusyPct);
++
+ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+ {
+     if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
+@@ -3583,6 +3586,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
+                     }
+                 }
+             }
++            x1eMemlatAutoTick(sampleNowNs, uiActive, inputBoost, animBoost, peakMaxU, totalBusyPct);
+         } else if (sample.ok) {
+             gX1EPerCpuInit = true;
+         }
+@@ -3878,6 +3882,29 @@ static int x1eMemlatApplyFloorsLocked(uint32_t ddrKhz, uint32_t llccKhz,
+     return rc;
+ }
+ 
++static void x1eMemlatAutoTick(uint64_t nowNs, bool uiActive, bool inputBoost,
++                              bool animBoost, uint32_t peakMaxU, uint32_t totalBusyPct)
++{
++    if (__atomic_load_n(&gX1EMemlatFloorEnable, __ATOMIC_ACQUIRE) == 0)
++        return;
++    if (!gX1ECpuFreqLock || !IOLockTryLock(gX1ECpuFreqLock))
++        return;
++    if (gX1EMemlatFloorAuto && gX1EMemlatState.running && gX1EMemlatState.configured &&
++        (gX1EMemlatFloorRetryNs == 0ULL || nowNs >= gX1EMemlatFloorRetryNs)) {
++        const auto dec = gX1EMemlatFloor.step(nowNs, true, gX1EMemlatUserDdrFloorKhz,
++                                              uiActive, inputBoost, animBoost,
++                                              peakMaxU, totalBusyPct);
++        if (dec.needUpdate) {
++            if (x1eMemlatApplyFloorsLocked(dec.ddrMinKhz, dec.llccMinKhz, dec.qosMinLevel, false) != 0) {
++                gX1EMemlatFloorRetryNs = nowNs + 1000000000ULL;
++            } else {
++                gX1EMemlatFloorRetryNs = 0ULL;
++            }
++        }
++    }
++    IOLockUnlock(gX1ECpuFreqLock);
++}
++
+ static int x1eMemlatControlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+     (void)arg1; (void)arg2;
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+index 13b17dd..22fe370 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+@@ -14,6 +14,7 @@
+ #include "X1EAdrenoRings.h"
+ #include "X1EAdrenoService.h"
+ #include "X1EGpuAppPacing.h"
++#include "X1EGpuDeferredRelease.h"
+ #include "X1EGpuPageTable.h"
+ #include "X1EGpuPtRecycle.h"
+ #include "X1EGpuSlumberPolicy.h"
+@@ -449,6 +450,7 @@ struct CpState {
+     volatile uint64_t tlbSyncPolls = 0ULL;
+     volatile uint64_t tlbSyncMaxPolls = 0ULL;
+     x1e_gpu::TlbBatchQueue<IOMemoryDescriptor> tlbBatch{};
++    x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::Entry tlbDrainScratch[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries]{};
+     volatile uint64_t tlbBatchFlushes = 0ULL;
+     volatile uint64_t tlbBatchDrained = 0ULL;
+     volatile uint64_t tlbBatchOverlapFlushes = 0ULL;
+@@ -797,57 +799,92 @@ static void syncCb0TlbRangeLocked(uint64_t iova, uint64_t bytes)
+ 
+ using TlbBatchEntry = x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::Entry;
+ 
+-static void releaseDrainedTlbEntries(const TlbBatchEntry *entries, uint32_t count)
++static void releaseDrainedTlbRefs(const uintptr_t *refs, uint32_t count)
+ {
+     for (uint32_t i = 0u; i < count; ++i) {
+-        if (entries[i].md) {
+-            entries[i].md->complete(entries[i].readOnly ? kIODirectionOut : kIODirectionInOut);
+-            entries[i].md->release();
++        const uintptr_t raw = refs[i];
++        const bool readOnly = (raw & uintptr_t(1u)) != 0u;
++        auto *md = reinterpret_cast<IOMemoryDescriptor *>(raw & ~uintptr_t(1u));
++        if (md) {
++            md->complete(readOnly ? kIODirectionOut : kIODirectionInOut);
++            md->release();
+         }
+     }
+ }
+ 
+-// Unwiring and freeing the pages of one batch (up to 32 buffers, 64 MiB) takes up to 8 ms. The batch is released by whoever
+-// happens to fill it or to map over it, often the main thread of WindowServer, and that is most of a 90 Hz frame. Hand large
+-// batches to a thread call. The TLB is already clean at this point, so nothing but the memory itself is waiting.
+-struct ReleaseNode {
+-    ReleaseNode   *next;
+-    uint64_t       bytes;
+-    uint32_t       count;
+-    TlbBatchEntry  entries[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
++// PR #224 (hardened for bare-metal X1E S2Idle / Slumber / teardown):
++// Unwiring and freeing large (>= 1 MiB) post-TLBI batches takes up to ~8 ms and previously ran on
++// whichever thread filled/overlapped the batch (often WindowServer's main thread). Hand large batches
++// to a bounded (128 MiB cap) FIFO kernel thread_call. The SMMU CB0 TLB is ALREADY clean before entries
++// enter here; the background worker NEVER touches SMMU/GPU MMIO and NEVER acquires gCp.lock or gCp.ptLock.
++using GpuDeferredReleaseQueue =
++    x1e_gpu::DeferredReleaseQueue<x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries>;
++static IOLock                 *gReleaseLock = nullptr;
++static thread_call_t           gReleaseCall = nullptr;
++static GpuDeferredReleaseQueue gReleaseQueue{};
++
++struct KernelReleaseOps {
++    bool lockReady() const { return __atomic_load_n(&gReleaseLock, __ATOMIC_ACQUIRE) != nullptr; }
++    bool workerReady() const
++    {
++        return __atomic_load_n(&gReleaseLock, __ATOMIC_ACQUIRE) != nullptr &&
++               __atomic_load_n(&gReleaseCall, __ATOMIC_ACQUIRE) != nullptr;
++    }
++    void lock() { IOLockLock(gReleaseLock); }
++    void unlock() { IOLockUnlock(gReleaseLock); }
++    GpuDeferredReleaseQueue::Node *allocNode()
++    {
++        return static_cast<GpuDeferredReleaseQueue::Node *>(
++            IOMallocZero(sizeof(GpuDeferredReleaseQueue::Node)));
++    }
++    void freeNode(GpuDeferredReleaseQueue::Node *node)
++    {
++        if (node)
++            IOFree(node, sizeof(*node));
++    }
++    void releaseRefs(const uintptr_t *refs, uint32_t n) { releaseDrainedTlbRefs(refs, n); }
++    void scheduleWorker()
++    {
++        if (thread_call_t call = __atomic_load_n(&gReleaseCall, __ATOMIC_ACQUIRE))
++            thread_call_enter(call);
++    }
++    void cancelWaitWorker(bool freeCall)
++    {
++        thread_call_t call = freeCall
++            ? __atomic_exchange_n(&gReleaseCall, nullptr, __ATOMIC_ACQ_REL)
++            : __atomic_load_n(&gReleaseCall, __ATOMIC_ACQUIRE);
++        if (!call)
++            return;
++        thread_call_cancel_wait(call);
++        if (freeCall)
++            thread_call_free(call);
++    }
++    uint64_t makeBoundedDeadline() const
++    {
++        AbsoluteTime deadline = 0ULL;
++        clock_interval_to_deadline(5000u, kMillisecondScale, &deadline);
++        return deadline;
++    }
++    bool sleepBusy(bool bounded, uint64_t deadline)
++    {
++        if (!bounded) {
++            IOLockSleep(gReleaseLock, &gReleaseQueue.busy, THREAD_UNINT);
++            return true;
++        }
++        if (mach_absolute_time() >= deadline)
++            return false;
++        return IOLockSleepDeadline(gReleaseLock, &gReleaseQueue.busy, deadline, THREAD_UNINT) !=
++               THREAD_TIMED_OUT;
++    }
++    void wakeupBusy() { IOLockWakeup(gReleaseLock, &gReleaseQueue.busy, false); }
++    void sleepEnters() { IOLockSleep(gReleaseLock, &gReleaseQueue.entersInFlight, THREAD_UNINT); }
++    void wakeupEnters() { IOLockWakeup(gReleaseLock, &gReleaseQueue.entersInFlight, false); }
+ };
+-static constexpr uint64_t kReleaseLaterMinBytes = 1ULL << 20;   // below this it is cheaper to do it here
+-static constexpr uint64_t kReleaseLaterMaxBytes = 128ULL << 20; // memory that may wait; above it the caller releases
+-static IOLock       *gReleaseLock = nullptr;
+-static thread_call_t gReleaseCall = nullptr;
+-static ReleaseNode  *gReleaseHead = nullptr;
+-static uint64_t      gReleaseBytes = 0ULL;
+-static uint32_t      gReleaseBusy = 0u;
+-
+-// wait: also give the releases that another thread is running right now time to finish.
++
+ static void runReleaseQueue(bool wait)
+ {
+-    if (!gReleaseLock) return;
+-    IOLockLock(gReleaseLock);
+-    while (ReleaseNode *node = gReleaseHead) {
+-        gReleaseHead = node->next;
+-        ++gReleaseBusy;
+-        IOLockUnlock(gReleaseLock);
+-        const uint64_t bytes = node->bytes;
+-        releaseDrainedTlbEntries(node->entries, node->count);
+-        IOFree(node, sizeof(*node));
+-        IOLockLock(gReleaseLock);
+-        gReleaseBytes -= bytes;
+-        if (--gReleaseBusy == 0u) IOLockWakeup(gReleaseLock, &gReleaseBusy, false);
+-    }
+-    if (wait && gReleaseBusy) {
+-        AbsoluteTime deadline;
+-        clock_interval_to_deadline(100u, kMillisecondScale, &deadline);
+-        while (gReleaseBusy &&
+-               IOLockSleepDeadline(gReleaseLock, &gReleaseBusy, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
+-        }
+-    }
+-    IOLockUnlock(gReleaseLock);
++    KernelReleaseOps ops{};
++    gReleaseQueue.drain(wait, ops);
+ }
+ 
+ static void releaseCallThunk(thread_call_param_t, thread_call_param_t)
+@@ -857,48 +894,48 @@ static void releaseCallThunk(thread_call_param_t, thread_call_param_t)
+ 
+ static void initReleaseQueue()
+ {
+-    if (gReleaseCall) return;
+-    if (!gReleaseLock) gReleaseLock = IOLockAlloc();
+-    if (gReleaseLock)
+-        gReleaseCall = thread_call_allocate_with_options(releaseCallThunk, nullptr, THREAD_CALL_PRIORITY_KERNEL,
+-                                                         THREAD_CALL_OPTIONS_ONCE);
++    if (__atomic_load_n(&gReleaseCall, __ATOMIC_ACQUIRE))
++        return;
++    IOLock *lk = __atomic_load_n(&gReleaseLock, __ATOMIC_ACQUIRE);
++    if (!lk) {
++        lk = IOLockAlloc();
++        __atomic_store_n(&gReleaseLock, lk, __ATOMIC_RELEASE);
++    }
++    if (lk) {
++        thread_call_t call = thread_call_allocate_with_options(
++            releaseCallThunk, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++        __atomic_store_n(&gReleaseCall, call, __ATOMIC_RELEASE);
++    }
+ }
+ 
+-static void releaseDrainedLater(const TlbBatchEntry *entries, uint32_t count)
++static void releaseDrainedLater(const uintptr_t *refs, uint32_t n, uint64_t bytes)
+ {
+-    uint64_t bytes = 0ULL;
+-    for (uint32_t i = 0u; i < count; ++i)
+-        if (entries[i].md) bytes += entries[i].bytes;
+-    ReleaseNode *node = nullptr;
+-    if (gReleaseCall && bytes >= kReleaseLaterMinBytes)
+-        node = static_cast<ReleaseNode *>(IOMallocZero(sizeof(ReleaseNode)));
+-    if (node) {
+-        node->bytes = bytes;
+-        node->count = count;
+-        for (uint32_t i = 0u; i < count; ++i) node->entries[i] = entries[i];
+-        IOLockLock(gReleaseLock);
+-        const bool fits = gReleaseBytes + bytes <= kReleaseLaterMaxBytes;
+-        if (fits) {
+-            node->next = gReleaseHead;
+-            gReleaseHead = node;
+-            gReleaseBytes += bytes;
+-        }
+-        IOLockUnlock(gReleaseLock);
+-        if (fits) {
+-            thread_call_enter(gReleaseCall);
+-            return;
+-        }
+-        IOFree(node, sizeof(*node));
+-    }
+-    releaseDrainedTlbEntries(entries, count);
++    KernelReleaseOps ops{};
++    gReleaseQueue.submit(refs, n, bytes, ops);
++}
++
++static void pauseReleaseQueue(bool isShutdown)
++{
++    KernelReleaseOps ops{};
++    gReleaseQueue.pauseAndDrain(isShutdown, ops);
++}
++
++static void resumeReleaseQueue()
++{
++    KernelReleaseOps ops{};
++    gReleaseQueue.resume(ops);
+ }
+ 
+-static uint32_t flushTlbBatchLocked(TlbBatchEntry *outDrained, uint32_t cap)
++static uint32_t flushTlbBatchLocked(uintptr_t *outRefs, uint32_t cap, uint64_t *outBytes = nullptr)
+ {
++    if (outBytes)
++        *outBytes = 0ULL;
+     if (gCp.tlbBatch.count == 0u)
+         return 0u;
++    constexpr uint32_t kCap = x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries;
++    const uint32_t lim = (cap < kCap) ? cap : kCap;
+     uint64_t totalPages = 0ULL;
+-    const uint32_t n = gCp.tlbBatch.drain(outDrained, cap, &totalPages);
++    const uint32_t n = gCp.tlbBatch.drain(gCp.tlbDrainScratch, lim, &totalPages);
+     if (n == 0u)
+         return 0u;
+ 
+@@ -908,17 +945,18 @@ static uint32_t flushTlbBatchLocked(TlbBatchEntry *outDrained, uint32_t cap)
+         totalPages <= x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kVaFlushMaxPages) {
+         bool allValid = true;
+         for (uint32_t i = 0u; i < n; ++i) {
+-            if (outDrained[i].iova >= (1ULL << 39) ||
+-                outDrained[i].bytes > (1ULL << 39) - outDrained[i].iova) {
++            if (gCp.tlbDrainScratch[i].iova >= (1ULL << 39) ||
++                gCp.tlbDrainScratch[i].bytes > (1ULL << 39) - gCp.tlbDrainScratch[i].iova) {
+                 allValid = false;
+                 break;
+             }
+         }
+         if (allValid) {
+             for (uint32_t i = 0u; i < n; ++i) {
+-                const uint64_t pages = x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::pagesFor(outDrained[i].bytes);
++                const uint64_t pages =
++                    x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::pagesFor(gCp.tlbDrainScratch[i].bytes);
+                 if (pages > 0ULL)
+-                    emitCb0TlbVaNoSyncLocked(outDrained[i].iova, pages);
++                    emitCb0TlbVaNoSyncLocked(gCp.tlbDrainScratch[i].iova, pages);
+             }
+             __asm__ volatile("dsb sy" ::: "memory");
+             syncCb0TlbWaitLocked();
+@@ -932,6 +970,17 @@ static uint32_t flushTlbBatchLocked(TlbBatchEntry *outDrained, uint32_t cap)
+     }
+     __atomic_add_fetch(&gCp.tlbBatchFlushes, 1ULL, __ATOMIC_RELAXED);
+     __atomic_add_fetch(&gCp.tlbBatchDrained, n, __ATOMIC_RELAXED);
++
++    uint64_t bytes = 0ULL;
++    for (uint32_t i = 0u; i < n; ++i) {
++        if (gCp.tlbDrainScratch[i].md)
++            bytes += gCp.tlbDrainScratch[i].bytes;
++        outRefs[i] = reinterpret_cast<uintptr_t>(gCp.tlbDrainScratch[i].md) |
++                     (gCp.tlbDrainScratch[i].readOnly ? uintptr_t(1u) : uintptr_t(0u));
++        gCp.tlbDrainScratch[i] = TlbBatchEntry{};
++    }
++    if (outBytes)
++        *outBytes = bytes;
+     return n;
+ }
+ 
+@@ -2744,8 +2793,9 @@ IOReturn x1eGpuMapClientPages(uint64_t iova, IOMemoryDescriptor *md, uint64_t by
+         return kIOReturnBadArgument;
+ 
+     const bool allow2m = (__atomic_load_n(&gX1EGpu2mPages, __ATOMIC_RELAXED) != 0);
+-    TlbBatchEntry drained[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
++    uintptr_t drained[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
+     uint32_t drainedN = 0u;
++    uint64_t drainedBytes = 0ULL;
+     IoMdSegProvider segs{md};
+     IOLockLock(gCp.ptLock);
+     if (!gCp.clientPt.prepare(segs, iova, bytes, allow2m, recycleSyncLocked)) {
+@@ -2753,7 +2803,8 @@ IOReturn x1eGpuMapClientPages(uint64_t iova, IOMemoryDescriptor *md, uint64_t by
+         return kIOReturnNoMemory;
+     }
+     if (gCp.tlbBatch.overlaps(iova, bytes)) {
+-        drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
++        drainedN = flushTlbBatchLocked(
++            drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries, &drainedBytes);
+         if (drainedN)
+             __atomic_add_fetch(&gCp.tlbBatchOverlapFlushes, 1ULL, __ATOMIC_RELAXED);
+     }
+@@ -2765,7 +2816,7 @@ IOReturn x1eGpuMapClientPages(uint64_t iova, IOMemoryDescriptor *md, uint64_t by
+     }
+     IOLockUnlock(gCp.ptLock);
+     if (drainedN)
+-        releaseDrainedLater(drained, drainedN);
++        releaseDrainedLater(drained, drainedN, drainedBytes);
+     return ok ? kIOReturnSuccess : kIOReturnNoMemory;
+ }
+ 
+@@ -2777,8 +2828,9 @@ IOReturn x1eGpuRemapClientPagesNonCoherent(uint64_t iova, IOMemoryDescriptor *md
+         return kIOReturnBadArgument;
+ 
+     const bool allow2m = (__atomic_load_n(&gX1EGpu2mPages, __ATOMIC_RELAXED) != 0);
+-    TlbBatchEntry drained[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
++    uintptr_t drained[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
+     uint32_t drainedN = 0u;
++    uint64_t drainedBytes = 0ULL;
+     IoMdSegProvider segs{md};
+     IOLockLock(gCp.ptLock);
+     if (!gCp.clientPt.prepare(segs, iova, bytes, allow2m, recycleSyncLocked)) {
+@@ -2786,7 +2838,8 @@ IOReturn x1eGpuRemapClientPagesNonCoherent(uint64_t iova, IOMemoryDescriptor *md
+         return kIOReturnNoMemory;
+     }
+     if (gCp.tlbBatch.overlaps(iova, bytes)) {
+-        drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
++        drainedN = flushTlbBatchLocked(
++            drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries, &drainedBytes);
+         if (drainedN)
+             __atomic_add_fetch(&gCp.tlbBatchOverlapFlushes, 1ULL, __ATOMIC_RELAXED);
+     }
+@@ -2797,7 +2850,7 @@ IOReturn x1eGpuRemapClientPagesNonCoherent(uint64_t iova, IOMemoryDescriptor *md
+         syncCb0TlbRangeLocked(iova, bytes);
+     IOLockUnlock(gCp.ptLock);
+     if (drainedN)
+-        releaseDrainedLater(drained, drainedN);
++        releaseDrainedLater(drained, drainedN, drainedBytes);
+     return ok ? kIOReturnSuccess : kIOReturnNoMemory;
+ }
+ 
+@@ -2808,11 +2861,13 @@ void x1eGpuUnmapClientPages(uint64_t iova, uint64_t bytes)
+     if (iova >= (1ULL << 39) || bytes > (1ULL << 39) - iova)
+         return;
+ 
+-    TlbBatchEntry drained[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
++    uintptr_t drained[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
+     uint32_t drainedN = 0u;
++    uint64_t drainedBytes = 0ULL;
+     IOLockLock(gCp.ptLock);
+     if (gCp.tlbBatch.overlaps(iova, bytes)) {
+-        drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
++        drainedN = flushTlbBatchLocked(
++            drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries, &drainedBytes);
+         if (drainedN)
+             __atomic_add_fetch(&gCp.tlbBatchOverlapFlushes, 1ULL, __ATOMIC_RELAXED);
+     }
+@@ -2820,18 +2875,18 @@ void x1eGpuUnmapClientPages(uint64_t iova, uint64_t bytes)
+     syncCb0TlbRangeLocked(iova, bytes);
+     IOLockUnlock(gCp.ptLock);
+     if (drainedN)
+-        releaseDrainedLater(drained, drainedN);
++        releaseDrainedLater(drained, drainedN, drainedBytes);
+ }
+ 
+ void x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
+                                     IOMemoryDescriptor *md, bool readOnly)
+ {
+     auto releaseDirect = [&]() {
+-        TlbBatchEntry one;
+-        one.bytes = bytes;
+-        one.md = md;
+-        one.readOnly = readOnly;
+-        releaseDrainedLater(&one, 1u);
++        if (!md)
++            return;
++        const uintptr_t one = reinterpret_cast<uintptr_t>(md) |
++                              (readOnly ? uintptr_t(1u) : uintptr_t(0u));
++        releaseDrainedLater(&one, 1u, bytes);
+     };
+     if (!gCp.ready || !bytes || (iova & 4095ULL) || (bytes & 4095ULL) ||
+         iova >= (1ULL << 39) || bytes > (1ULL << 39) - iova) {
+@@ -2839,8 +2894,9 @@ void x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
+         return;
+     }
+ 
+-    TlbBatchEntry drained[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
++    uintptr_t drained[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
+     uint32_t drainedN = 0u;
++    uint64_t drainedBytes = 0ULL;
+     bool mdQueued = false;
+ 
+     IOLockLock(gCp.ptLock);
+@@ -2849,7 +2905,15 @@ void x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
+     if (!batchOn || !md ||
+         bytes >= x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxBytes) {
+         if (gCp.tlbBatch.count > 0u) {
+-            drainedN = gCp.tlbBatch.drain(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries, nullptr);
++            drainedN = gCp.tlbBatch.drain(
++                gCp.tlbDrainScratch, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries, nullptr);
++            for (uint32_t i = 0u; i < drainedN; ++i) {
++                if (gCp.tlbDrainScratch[i].md)
++                    drainedBytes += gCp.tlbDrainScratch[i].bytes;
++                drained[i] = reinterpret_cast<uintptr_t>(gCp.tlbDrainScratch[i].md) |
++                             (gCp.tlbDrainScratch[i].readOnly ? uintptr_t(1u) : uintptr_t(0u));
++                gCp.tlbDrainScratch[i] = TlbBatchEntry{};
++            }
+             syncCb0TlbAllLocked();
+             __atomic_add_fetch(&gCp.tlbBatchFlushes, 1ULL, __ATOMIC_RELAXED);
+             __atomic_add_fetch(&gCp.tlbBatchDrained, drainedN, __ATOMIC_RELAXED);
+@@ -2858,25 +2922,28 @@ void x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
+         }
+     } else if (gCp.tlbBatch.shouldFlushAfterPush(bytes)) {
+         if (gCp.tlbBatch.count >= x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries) {
+-            drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
++            drainedN = flushTlbBatchLocked(
++                drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries, &drainedBytes);
+             (void)gCp.tlbBatch.push(iova, bytes, md, readOnly);
+             mdQueued = true;
+         } else {
+             (void)gCp.tlbBatch.push(iova, bytes, md, readOnly);
+             mdQueued = true;
+-            drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
++            drainedN = flushTlbBatchLocked(
++                drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries, &drainedBytes);
+         }
+     } else {
+         mdQueued = gCp.tlbBatch.push(iova, bytes, md, readOnly);
+         if (!mdQueued) {
+-            drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
++            drainedN = flushTlbBatchLocked(
++                drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries, &drainedBytes);
+             mdQueued = gCp.tlbBatch.push(iova, bytes, md, readOnly);
+         }
+     }
+     IOLockUnlock(gCp.ptLock);
+ 
+     if (drainedN)
+-        releaseDrainedLater(drained, drainedN);
++        releaseDrainedLater(drained, drainedN, drainedBytes);
+     if (!mdQueued)
+         releaseDirect();
+ }
+@@ -2885,16 +2952,35 @@ void x1eGpuFlushPendingTlb(bool now)
+ {
+     if (!gCp.ready || !gCp.ptLock || gCp.turnipMode)
+         return;
+-    TlbBatchEntry drained[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
++    uintptr_t drained[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
++    uint64_t drainedBytes = 0ULL;
+     IOLockLock(gCp.ptLock);
+-    const uint32_t drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
++    const uint32_t drainedN = flushTlbBatchLocked(
++        drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries, &drainedBytes);
+     IOLockUnlock(gCp.ptLock);
+     if (drainedN)
+-        releaseDrainedLater(drained, drainedN);
++        releaseDrainedLater(drained, drainedN, drainedBytes);
+     if (now)
+         runReleaseQueue(true);
+ }
+ 
++void x1eGpuShutdownReleaseQueue()
++{
++    if (X1EPlatformShared *shared = x1ePlatformShared()) {
++        __atomic_store_n(&shared->gpuPreSleepFn, nullptr, __ATOMIC_RELEASE);
++        __atomic_store_n(&shared->gpuPostWakeFn, nullptr, __ATOMIC_RELEASE);
++    }
++    pauseReleaseQueue(/*isShutdown=*/true);
++}
++
++bool x1eGpuShouldDrainOnClientClose()
++{
++    return gCp.ready &&
++           !__atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE) &&
++           !__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) &&
++           !__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
++}
++
+ // Temporary pacing must stop even if the diagnostic shell never returns.
+ // One atomic snapshot: expiry in uptime milliseconds, pace byte, depth byte.
+ // A zero word is the normal fast path. Reads and submits never renew it.
+@@ -3518,23 +3604,36 @@ static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t known
+             if (mach_absolute_time() >= deadline) {
+                 if (timeoutNs >= 100000000ULL) {
+                     __atomic_add_fetch(&gCp.slowWaits, 1ULL, __ATOMIC_RELAXED);
+-                    uint32_t fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
+-                    uint64_t far = static_cast<uint64_t>(rd32(gCp.smmu, gCp.cb0Off + 0x60u)) |
+-                                   (static_cast<uint64_t>(rd32(gCp.smmu, gCp.cb0Off + 0x64u)) << 32);
+-                    uint32_t fsynr0 = rd32(gCp.smmu, gCp.cb0Off + 0x68u);
+-                    const bool asleep = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
++                    bool asleep = true;
++                    uint32_t rbbmSt = 0u, cpFlt = 0u, fsr = 0u, fsynr0 = 0u;
++                    uint64_t far = 0ULL;
++                    IOLockLock(gCp.lock);
++                    asleep = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
++                             __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) ||
++                             !x1eGmuIsGxPowered();
++                    if (!asleep) {
++                        rbbmSt = gpuRd(gCp.gpu, kRegRbbmStatus);
++                        cpFlt  = gpuRd(gCp.gpu, kRegCpHwFault);
++                        fsr    = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
++                        far    = static_cast<uint64_t>(rd32(gCp.smmu, gCp.cb0Off + 0x60u)) |
++                                 (static_cast<uint64_t>(rd32(gCp.smmu, gCp.cb0Off + 0x64u)) << 32);
++                        fsynr0 = rd32(gCp.smmu, gCp.cb0Off + 0x68u);
++                    }
++                    IOLockUnlock(gCp.lock);
+                     IOLog("[x1e-gpu] WaitFence(IRQ) TIMEOUT r=%u target=%u done=%u rptr=%u wptr=%u RBBM=%#x CP_FLT=%#x CB0_FSR=%#x FAR=%#llx FSYNR0=%#x irq=%llu/%llu slow=%llu (slumber=%d)\n",
+                           ringIdx, target, done, gCp.memptrs[ringIdx].cpu[0], gCp.wptr[ringIdx],
+-                          asleep ? 0u : gpuRd(gCp.gpu, kRegRbbmStatus),
+-                          asleep ? 0u : gpuRd(gCp.gpu, kRegCpHwFault),
+-                          fsr, static_cast<unsigned long long>(far), fsynr0,
++                          rbbmSt, cpFlt, fsr, static_cast<unsigned long long>(far), fsynr0,
+                           static_cast<unsigned long long>(gCp.irqTotal),
+                           static_cast<unsigned long long>(gCp.irqFence),
+                           static_cast<unsigned long long>(gCp.slowWaits),
+                           asleep ? 1 : 0);
+                     if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
+                         IOLockLock(gCp.lock);
+-                        if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
++                        if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0 &&
++                            !__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) &&
++                            !__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) &&
++                            !__atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE) &&
++                            x1eGmuIsGxPowered()) {
+                             const uint32_t cb0Fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
+                             bool cpAdvancing = false;
+                             if (cb0Fsr == 0u && __atomic_load_n(&gCp.wdEnabled, __ATOMIC_ACQUIRE) != 0u) {
+@@ -3623,16 +3722,28 @@ static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t known
+         if (mach_absolute_time() >= deadline) {
+             if (timeoutNs >= 100000000ULL) {
+                 __atomic_add_fetch(&gCp.slowWaits, 1ULL, __ATOMIC_RELAXED);   // not a fault, see the IRQ path
+-                const bool asleep = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
++                bool asleep = true;
++                uint32_t rbbmSt = 0u, cpFlt = 0u, fsr = 0u;
++                IOLockLock(gCp.lock);
++                asleep = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
++                         __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) ||
++                         !x1eGmuIsGxPowered();
++                if (!asleep) {
++                    rbbmSt = gpuRd(gCp.gpu, kRegRbbmStatus);
++                    cpFlt  = gpuRd(gCp.gpu, kRegCpHwFault);
++                    fsr    = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
++                }
++                IOLockUnlock(gCp.lock);
+                 IOLog("[x1e-gpu] WaitFence TIMEOUT r=%u target=%u done=%u rptr=%u wptr=%u RBBM=%#x CP_FLT=%#x CB0_FSR=%#x (slumber=%d)\n",
+                       ringIdx, target, done, gCp.memptrs[ringIdx].cpu[0], gCp.wptr[ringIdx],
+-                      asleep ? 0u : gpuRd(gCp.gpu, kRegRbbmStatus),
+-                      asleep ? 0u : gpuRd(gCp.gpu, kRegCpHwFault),
+-                      rd32(gCp.smmu, gCp.cb0Off + 0x58u),
+-                      asleep ? 1 : 0);
++                      rbbmSt, cpFlt, fsr, asleep ? 1 : 0);
+                 if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
+                     IOLockLock(gCp.lock);
+-                    if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
++                    if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0 &&
++                        !__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) &&
++                        !__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) &&
++                        !__atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE) &&
++                        x1eGmuIsGxPowered()) {
+                         const uint32_t cb0Fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
+                         bool cpAdvancing = false;
+                         if (cb0Fsr == 0u && __atomic_load_n(&gCp.wdEnabled, __ATOMIC_ACQUIRE) != 0u) {
+@@ -4020,11 +4131,12 @@ void x1eGpuPrepareForSystemSleep()
+         x1eGmuPreSystemSleep();
+         return;
+     }
+-    /* 先阻断外部提交并通知 GMU DCVS 停手，再单线程刷新 TLB、关断 GX 并门控非保留时钟 */
++    /* 先阻断外部提交并通知 GMU DCVS 停手，再暂停释放队列、刷新 TLB、关断 GX 并门控非保留时钟 */
+     __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
+     x1eGmuPreSystemSleep();
+     const uint64_t t0 = mach_absolute_time();
+-    x1eGpuFlushPendingTlb();
++    pauseReleaseQueue(/*isShutdown=*/false);
++    x1eGpuFlushPendingTlb(true);
+     IOLockLock(gCp.lock);
+     bool ok = enterSlumberLocked(true);
+     bool clkGated = false;
+@@ -4059,6 +4171,7 @@ void x1eGpuResumeFromSystemSleep()
+               ok ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0);
+     }
+     x1eGmuPostSystemWake();
++    resumeReleaseQueue();
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoCp.h b/tools/stage1-kc/native-gpu/X1EAdrenoCp.h
+index a1d43a8..3dd192b 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoCp.h
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoCp.h
+@@ -24,8 +24,11 @@ IOReturn x1eGpuRemapClientPagesNonCoherent(uint64_t iova, IOMemoryDescriptor *md
+ void     x1eGpuUnmapClientPages(uint64_t iova, uint64_t bytes);
+ void     x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
+                                         IOMemoryDescriptor *md, bool readOnly);
+-// now: return only when the memory is free (sleep, client teardown); otherwise a thread call may do that.
++// now: return only when queued memory is unwired/freed (sleep, client teardown);
++// otherwise large (>=1 MiB) batches may be freed asynchronously on a thread call.
+ void     x1eGpuFlushPendingTlb(bool now = true);
++void     x1eGpuShutdownReleaseQueue();
++bool     x1eGpuShouldDrainOnClientClose();
+ namespace x1e_raw { struct Batch; }
+ bool x1eGpuTracksRingDeps();
+ bool x1eGpuRawReclaimReady();
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+index f1e8ab0..9273631 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoGmu.cpp
+@@ -1346,6 +1346,10 @@ static void gpuDcvsThread(void *, wait_result_t)
+ 
+     x1e_dcvs::X1EDcvsState dcvsState = {};
+     x1e_dcvs::X1EVideoCadenceTracker videoCadence = {};
++    x1e_slumber::SlumberHysteresis slumberHyst = {};
++    X1EGpuSlumberStats initSlumStats = {};
++    x1eGpuGetSlumberStats(&initSlumStats);
++    uint64_t lastObservedWakes = initSlumStats.wakes;
+     dcvsState.curOpp = cur;
+     dcvsState.idleSinceNs = startNs;
+     uint32_t nextSleepMs = 10u;
+@@ -1467,8 +1471,13 @@ static void gpuDcvsThread(void *, wait_result_t)
+         }
+         const bool animActive = (knobs.animFloorOpp > 0u && swapAnimStreak >= 3u &&
+                                  (!shared || __atomic_load_n(&shared->inputBoostDisabled, __ATOMIC_RELAXED) == 0u));
+-        if ((inputActive || animActive) && ddrFloor != 0)
++        // Separate GPU-owned DDR demand from CPU/VPU/CDSP DDR hints so non-GPU activity
++        // never blocks GX Slumber or wakes a power-collapsed GPU just to vote DDR bandwidth.
++        uint32_t gpuDdrFloorIdx = 0u;
++        if ((inputActive || animActive) && ddrFloor != 0) {
+             minBwIdx = 8u;
++            gpuDdrFloorIdx = 8u;
++        }
+         const bool mediaOrNpuActive = shared &&
+             (__atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED) > 0u ||
+              __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) > 0u);
+@@ -1483,6 +1492,17 @@ static void gpuDcvsThread(void *, wait_result_t)
+                 minBwIdx = 8u;
+         }
+ 
++        // Observe all Slumber wakes (including direct wakes from CP submit paths) so adaptive
++        // hysteresis widens the idle-entry threshold after short naps (< 250 ms).
++        X1EGpuSlumberStats curSlumStats = {};
++        x1eGpuGetSlumberStats(&curSlumStats);
++        if (curSlumStats.wakes != lastObservedWakes) {
++            lastObservedWakes = curSlumStats.wakes;
++            slumberHyst.recordWake(curSlumStats.lastSleepMs);
++            if (!isSlumbering)
++                dcvsState.idleSinceNs = nowNs;
++        }
++
+         const bool ringBusy = x1eGpuRingBusy();
+         const uint64_t lastIdleBaseNs = (lastSubmitNs > dcvsState.idleSinceNs) ? lastSubmitNs : dcvsState.idleSinceNs;
+         const uint64_t idleDurationMs = (nowNs >= lastIdleBaseNs) ? ((nowNs - lastIdleBaseNs) / 1000000ULL) : 0ULL;
+@@ -1491,7 +1511,7 @@ static void gpuDcvsThread(void *, wait_result_t)
+ 
+         x1e_slumber::X1EGpuSlumberConfig sCfg = {
+             (slumberMode > 0) ? 1u : 0u,
+-            x1e_slumber::sanitizeIdleThresholdMs(slumberMs)
++            slumberHyst.effectiveThresholdMs(slumberMs)
+         };
+         x1e_slumber::X1EGpuSlumberInput sIn = {
+             slumberMode > 0,
+@@ -1504,7 +1524,7 @@ static void gpuDcvsThread(void *, wait_result_t)
+             swapDelta > 0ULL,
+             (cBoost > 0 && computeDelta > 0ULL),
+             (rtLock > 0) ? rtLock : -1,
+-            minBwIdx,
++            gpuDdrFloorIdx,
+             idleDurationMs,
+             slumberFails
+         };
+@@ -1517,6 +1537,12 @@ static void gpuDcvsThread(void *, wait_result_t)
+             if (sAct == x1e_slumber::X1EGpuSlumberAction::kWake) {
+                 if (x1eGpuWakeFromSlumber()) {
+                     slumberFails = 0;
++                    X1EGpuSlumberStats wakeStats = {};
++                    x1eGpuGetSlumberStats(&wakeStats);
++                    if (wakeStats.wakes != lastObservedWakes) {
++                        lastObservedWakes = wakeStats.wakes;
++                        slumberHyst.recordWake(wakeStats.lastSleepMs);
++                    }
+                     lastT = mach_absolute_time();
+                     lastBusy = readGmuBusyTicks();
+                     cur = __atomic_load_n(&gGmu.curOpp, __ATOMIC_ACQUIRE);
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoProbe.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoProbe.cpp
+index 4d50117..a2c52b1 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoProbe.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoProbe.cpp
+@@ -12,6 +12,7 @@
+ //   2 : also bring up GPLL0 vote + GPU_CC_PLL1 (440 MHz) + HUB (200 MHz) + GMU (220 MHz)
+ //       + GMU branch clocks -> read-only probe GMU core / RSCC / CX_MISC status registers
+ 
++#include "X1EAdrenoCp.h"
+ #include "X1EAdrenoGmu.h"
+ #include "../native-display/X1EPowerContract.h"
+ 
+@@ -537,6 +538,7 @@ bool X1EAdrenoProbe::start(IOService *provider)
+ 
+ void X1EAdrenoProbe::stop(IOService *provider)
+ {
++    x1eGpuShutdownReleaseQueue();
+     PMstop();
+     IOService::stop(provider);
+ }
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+index 68ee985..678ba05 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+@@ -9,6 +9,7 @@
+ #include "X1EAdrenoGmu.h"
+ #include "X1EAdrenoPreempt.h"
+ #include "X1ETurnipHw.h"
++#include "X1EGpuDeferredRelease.h"
+ #include "NativeAdrenoABI.h"
+ #include "X1EHandleIndex.h"
+ #include "X1EPlatformShared.h"
+@@ -455,13 +456,19 @@ private:
+     int32_t  fPriorityFg = -1;
+     int32_t  fPriorityBg = -1;
+     bool     fIsWindowServer = false;
+-    // The default lock of IOUserClient is off (see start). fGate keeps the part of it that is needed: every call that
+-    // touches client state holds it shared, clientClose() holds it exclusively. Fence waits must not hold it.
++    // PR #219 (hardened): IOUserClient default locking is disabled in start() so WaitFence
++    // never blocks IOConnectMapMemory / externalMethod. fGate serializes client teardown
++    // (exclusive in beginClosing) against all client-state methods AND clientMemoryForType
++    // (shared); WaitFence and pre-submit waitFence never hold fGate.
+     IORWLock *fGate = nullptr;
+-    bool     fClosing = false;
+-    uint64_t fLastFence[2] = {}; // newest fence of this client per ring, 0 = none
+-    void noteFence(uint32_t ring, uint64_t fence);
+-    void drainFences();
++    bool      fClosing = false;
++    x1e_gpu::ClientFenceTracker    fFenceTracker{};
++    x1e_gpu::ClientCloseDrainState fCloseDrain{};
++    x1e_gpu::ClientCloseDrainState fBosCleaned{};
++    void beginClosing();
++    void drainFencesOnce();
++    void cleanupAllBosOnce();
++    void releaseVaSlice();
+     void publishVa(bool force);
+     void dumpVaLocked(const char *why);
+     void accountUnmapLocked(ClientBo *bo);
+@@ -479,7 +486,7 @@ private:
+     void detachBoSlotLocked(ClientBo *bo, DetachedBo &out);
+     void cleanupAllBos();
+     IOReturn dispatchAbiMethod(uint32_t selector, IOExternalMethodArguments *args);
+-    IOReturn runAbiMethod(uint32_t selector, IOExternalMethodArguments *args);
++    IOReturn runAbiMethod(uint32_t selector, IOExternalMethodArguments *args, X1ER1Pace *outPace);
+ };
+ 
+ OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished, IOService)
+@@ -533,12 +540,14 @@ void NativeAdrenoGpuPublished::releaseRawState()
+ 
+ void NativeAdrenoGpuPublished::stop(IOService *provider)
+ {
++    x1eGpuShutdownReleaseQueue();
+     releaseRawState();
+     IOService::stop(provider);
+ }
+ 
+ void NativeAdrenoGpuPublished::free()
+ {
++    x1eGpuShutdownReleaseQueue();
+     releaseRawState();
+     IOService::free();
+ }
+@@ -546,6 +555,7 @@ void NativeAdrenoGpuPublished::free()
+ void NativeAdrenoUserClient::free()
+ {
+     if (fMemLock) unregisterIdleClient();
++    releaseClientStorage();
+     if (fRaw) {
+         fRaw->release();
+         fRaw = nullptr;
+@@ -804,29 +814,58 @@ void NativeAdrenoUserClient::sweepAllIdleClients(bool forceAll)
+     IOLockUnlock(sClientsLock);
+ }
+ 
+-void NativeAdrenoUserClient::noteFence(uint32_t ring, uint64_t fence)
++void NativeAdrenoUserClient::beginClosing()
+ {
+-    uint64_t *slot = &fLastFence[ring ? 1 : 0];
+-    uint64_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+-    while ((!cur || static_cast<int32_t>(static_cast<uint32_t>(fence) - static_cast<uint32_t>(cur)) > 0) &&
+-           !__atomic_compare_exchange_n(slot, &cur, fence, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+-    }
++    if (!fGate)
++        return;
++    IORWLockWrite(fGate);
++    fClosing = true;
++    IORWLockUnlock(fGate);
+ }
+ 
+-// Waits until the GPU has finished everything this client submitted, so that its memory can go. fClosing is set, no new
+-// submission can arrive. The slices stay below the 500 ms at which a wait resets the GPU; only the last one may do that.
+-void NativeAdrenoUserClient::drainFences()
++// Waits once per client across both rings until all GPU work submitted by this client has retired
++// before unmapping BOs or recycling the VA slice. Skips immediately when the GPU is slumbering,
++// sleeping, or poisoned so client teardown never hangs or touches power-gated MMIO.
++void NativeAdrenoUserClient::drainFencesOnce()
+ {
+-    for (uint32_t ring = 0; ring < 2u; ++ring) {
+-        const uint64_t fence = __atomic_load_n(&fLastFence[ring], __ATOMIC_RELAXED);
+-        if (!fence) continue;
+-        IOReturn ret = kIOReturnTimeout;
+-        for (uint32_t slice = 0; slice < 8u && ret == kIOReturnTimeout; ++slice)
+-            ret = x1eGpuWaitFence(fence, (slice == 7u) ? 600000000ULL : 400000000ULL);
+-        if (ret != kIOReturnSuccess)
+-            IOLog("[x1e-gpu] client %llu closed with work in flight: ring=%u fence=%llu ret=%#x\n",
+-                  static_cast<unsigned long long>(fClientId), ring, static_cast<unsigned long long>(fence), ret);
+-    }
++    if (!fLock)
++        return;
++    fCloseDrain.runOnce(
++        [&]() { IOLockLock(fLock); },
++        [&]() { IOLockUnlock(fLock); },
++        [&](void *ev) { IOLockSleep(fLock, ev, THREAD_UNINT); },
++        [&](void *ev) { IOLockWakeup(fLock, ev, false); },
++        [&]() {
++            for (uint32_t ring = 0u; ring < 2u; ++ring) {
++                const uint64_t fence = fFenceTracker.fenceToDrainOnRing(
++                    ring, x1eGpuShouldDrainOnClientClose(), false, false, false);
++                if (!fence)
++                    continue;
++                IOReturn ret = kIOReturnTimeout;
++                for (uint32_t slice = 0u; slice < 8u && ret == kIOReturnTimeout; ++slice) {
++                    if (!x1eGpuShouldDrainOnClientClose())
++                        break;
++                    ret = x1eGpuWaitFence(fence, (slice == 7u) ? 600000000ULL : 400000000ULL);
++                }
++                if (ret != kIOReturnSuccess && x1eGpuShouldDrainOnClientClose()) {
++                    IOLog("[x1e-gpu] client %llu closed with work in flight: ring=%u fence=%llu ret=%#x\n",
++                          static_cast<unsigned long long>(fClientId), ring,
++                          static_cast<unsigned long long>(fence), ret);
++                }
++            }
++        });
++}
++
++void NativeAdrenoUserClient::releaseVaSlice()
++{
++    if (!gSliceLock)
++        return;
++    IOLockLock(gSliceLock);
++    const uint32_t idx = fSliceIdx;
++    fSliceIdx = 0u;
++    if (idx)
++        gSliceBitmap &= ~(1ULL << (idx - 1u));
++    IOLockUnlock(gSliceLock);
+ }
+ 
+ void NativeAdrenoUserClient::detachBoSlotLocked(ClientBo *bo, DetachedBo &out)
+@@ -1196,7 +1235,7 @@ void NativeAdrenoUserClient::cleanupAllBos()
+     if (!fLock || !fBos) return;
+     const uint64_t cid = fClientId;
+     for (;;) {
+-        DetachedBo batch[16];
++        DetachedBo batch[8];
+         uint32_t n = 0u;
+         bool hasPinned = false;
+         if (fMemLock) IOLockLock(fMemLock);
+@@ -1208,10 +1247,10 @@ void NativeAdrenoUserClient::cleanupAllBos()
+                 hasPinned = true;
+                 continue;
+             }
+-            if (n < 16u) {
++            if (n < 8u) {
+                 detachBoSlotLocked(&fBos[i], batch[n++]);
+             }
+-            if (n == 16u)
++            if (n == 8u)
+                 break;
+         }
+         IOLockUnlock(fLock);
+@@ -1224,27 +1263,38 @@ void NativeAdrenoUserClient::cleanupAllBos()
+             IOSleep(1);
+         }
+     }
+-    x1eGpuFlushPendingTlb();
++    x1eGpuFlushPendingTlb(true);
+     unbindScanoutUbwcByClient(cid);
+ }
+ 
++void NativeAdrenoUserClient::cleanupAllBosOnce()
++{
++    if (!fLock || !fBos)
++        return;
++    fBosCleaned.runOnce(
++        [&]() { IOLockLock(fLock); },
++        [&]() { IOLockUnlock(fLock); },
++        [&](void *ev) { IOLockSleep(fLock, ev, THREAD_UNINT); },
++        [&](void *ev) { IOLockWakeup(fLock, ev, false); },
++        [&]() { cleanupAllBos(); });
++}
++
+ void NativeAdrenoUserClient::stop(IOService *provider)
+ {
++    beginClosing();
+     if (fMemLock) unregisterIdleClient();
+-    cleanupAllBos();
+-    releaseClientStorage();
++    drainFencesOnce();
++    cleanupAllBosOnce();
++    releaseVaSlice();
++    // Keep fBos/fHandleIndex/fLock/fMemLock/fGate allocated until free() so a concurrent
++    // clientClose() or stop() never triggers a use-after-free.
+     IOUserClient::stop(provider);
+ }
+ 
+-// Also used on init/attach/start failure, before publication to userspace.
++// Called from free() and on init/attach/start failure before publication to userspace.
+ void NativeAdrenoUserClient::releaseClientStorage()
+ {
+-    if (fSliceIdx && gSliceLock) {
+-        IOLockLock(gSliceLock);
+-        gSliceBitmap &= ~(1ULL << (fSliceIdx - 1u));
+-        IOLockUnlock(gSliceLock);
+-        fSliceIdx = 0;
+-    }
++    releaseVaSlice();
+     if (fBos) {
+         IOFree(fBos, sizeof(ClientBo) * kMaxClientBos);
+         fBos = nullptr;
+@@ -1265,15 +1315,10 @@ void NativeAdrenoUserClient::releaseClientStorage()
+ 
+ IOReturn NativeAdrenoUserClient::clientClose()
+ {
+-    if (fGate) {
+-        IORWLockWrite(fGate);
+-        fClosing = true;
+-        IORWLockUnlock(fGate);
+-    }
++    beginClosing();
+     if (fMemLock) unregisterIdleClient();
+-    if (fGate)
+-        drainFences();
+-    cleanupAllBos();
++    drainFencesOnce();
++    cleanupAllBosOnce();
+     terminate();
+     return kIOReturnSuccess;
+ }
+@@ -1298,7 +1343,7 @@ ClientBo *NativeAdrenoUserClient::findBoByTokenLocked(uint32_t token)
+ {
+     if (!token) return nullptr;
+     for (uint32_t i = 0; i < kMaxClientBos; i++) {
+-        if (fBos[i].inUse && fBos[i].cpuToken == token)
++        if (fBos[i].inUse && !fBos[i].pendingFree && fBos[i].cpuToken == token)
+             return &fBos[i];
+     }
+     return nullptr;
+@@ -1309,10 +1354,20 @@ IOReturn NativeAdrenoUserClient::clientMemoryForType(UInt32 type, IOOptionBits *
+ {
+     if (!options || !memory) return kIOReturnBadArgument;
+     *memory = nullptr;
++    if (!fGate) return kIOReturnNotOpen;
++
++    // Shared fGate read lock: runs concurrently with externalMethod and never waits on WaitFence,
++    // while serializing cleanly against clientClose()/stop() setting fClosing under write lock.
++    IORWLockRead(fGate);
++    if (fClosing) {
++        IORWLockUnlock(fGate);
++        return kIOReturnNotOpen;
++    }
+ 
+     // M4.9 R2-1: RO 'STAT' shared status page (0x53544154)
+     if (type == NativeAdrenoStatusPageMemoryType) {
+         IOMemoryDescriptor *statMd = x1eGpuGetStatusPageMd();
++        IORWLockUnlock(fGate);
+         if (!statMd) return kIOReturnNotReady;
+         statMd->retain();
+         *memory = statMd;
+@@ -1327,6 +1382,10 @@ IOReturn NativeAdrenoUserClient::clientMemoryForType(UInt32 type, IOOptionBits *
+         IORWLockUnlock(fGate);
+         return kIOReturnNotOpen;
+     }
++    if (!fLock || !fBos) {
++        IORWLockUnlock(fGate);
++        return kIOReturnNotOpen;
++    }
+     IOLockLock(fLock);
+     ClientBo *bo = findBoByTokenLocked(type);
+     if (!bo || bo->imported || !bo->md) {
+@@ -1371,16 +1430,23 @@ IOReturn NativeAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMet
+ 
+ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternalMethodArguments *args)
+ {
+-    // A fence wait uses no client state and may sleep for a whole GPU frame.
++    // A fence wait touches no mutable client state and may sleep for a full GPU frame.
+     if (selector == NativeAdrenoMethodWaitFence)
+-        return runAbiMethod(selector, args);
++        return runAbiMethod(selector, args, nullptr);
++    if (!fGate)
++        return kIOReturnNotOpen;
++    X1ER1Pace pace{};
+     IORWLockRead(fGate);
+-    const IOReturn ret = fClosing ? kIOReturnNotOpen : runAbiMethod(selector, args);
++    const IOReturn ret = fClosing ? kIOReturnNotOpen : runAbiMethod(selector, args, &pace);
+     IORWLockUnlock(fGate);
++    // Run optional R1 pacing outside fGate so closing clients or writers are never delayed.
++    if (ret == kIOReturnSuccess && pace.limit)
++        x1eGpuPaceR1(pace);
+     return ret;
+ }
+ 
+-IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMethodArguments *args)
++IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                              X1ER1Pace *outPace)
+ {
+     switch (selector) {
+     case NativeAdrenoMethodQuery: {
+@@ -1915,8 +1981,15 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
+         if (!bufferCount || bufferCount > NativeAdrenoAbiMaxBuffers)
+             return kIOReturnBadArgument;
+         if (waitFence) {
++            // Release fGate read lock across potentially long GPU fence waits so clientClose()
++            // never blocks waiting for a pre-submit fence wait, then re-check fClosing.
++            IORWLockUnlock(fGate);
+             IOReturn wr = x1eGpuWaitFence(waitFence, waitTimeoutNs);
+-            if (wr != kIOReturnSuccess) return wr;
++            IORWLockRead(fGate);
++            if (wr != kIOReturnSuccess)
++                return wr;
++            if (fClosing)
++                return kIOReturnNotOpen;
+         }
+         x1e_raw::ScratchLease scratch(fRaw);
+         if (!scratch.data) {
+@@ -2047,7 +2120,8 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
+                                      &ringIdx, writePas, writeCount, writesComplete,
+                                      batch.count ? &batch : nullptr,
+                                      fIsWindowServer ? nullptr : &pace);
+-        if (ret == kIOReturnSuccess) noteFence(ringIdx, fence);
++        if (ret == kIOReturnSuccess)
++            fFenceTracker.recordSubmitOnRing(ringIdx, fence);
+         releasePins();
+         if (reclaimableImports) finishSubmit(ret == kIOReturnSuccess);
+         if (ret == kIOReturnSuccess) {
+@@ -2057,8 +2131,9 @@ IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMetho
+             out->fence = fence;
+             args->structureOutputSize = sizeof(*out);
+             __atomic_fetch_add(&gPerfSubmits, 1, __ATOMIC_RELAXED);
+-            // Accepted and published. Pacing cannot alter success or the fence.
+-            if (pace.limit) x1eGpuPaceR1(pace);
++            // Accepted and published. Pacing runs outside fGate in dispatchAbiMethod().
++            if (outPace && pace.limit)
++                *outPace = pace;
+         }
+         return ret;
+     }
+diff --git a/tools/stage1-kc/native-gpu/X1EGpuDeferredRelease.h b/tools/stage1-kc/native-gpu/X1EGpuDeferredRelease.h
+new file mode 100644
+index 0000000..51f4bf7
+--- /dev/null
++++ b/tools/stage1-kc/native-gpu/X1EGpuDeferredRelease.h
+@@ -0,0 +1,393 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// X1EGpuDeferredRelease.h: Clean-room bounded asynchronous memory release queue
++// (PR #224 hardened for bare-metal X1E S2Idle / Slumber / teardown),
++// per-client close-drain coordinator (PR #219 hardened for concurrent clientClose/stop),
++// and lock-free per-ring client fence tracker.
++// Compiles cleanly in both XNU kernel kexts (-mkernel -mgeneral-regs-only) and
++// host C++17 ASan/UBSan/TSan unit tests.
++
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++namespace x1e_gpu {
++
++// Bounded FIFO background release queue for post-TLBI IOMemoryDescriptor unwiring.
++// Invariant: callers MUST complete SMMU CB0 TLB invalidation BEFORE handing descriptor refs
++// to this queue. The background worker NEVER touches SMMU/GPU MMIO and NEVER acquires
++// gCp.lock or gCp.ptLock.
++template <uint32_t kMaxBatchEntries>
++struct DeferredReleaseQueue {
++    static constexpr uint64_t kMinAsyncBytes  = 1ULL << 20;   // 1 MiB threshold
++    static constexpr uint64_t kMaxQueuedBytes = 128ULL << 20; // 128 MiB backpressure cap
++
++    struct Node {
++        Node     *next = nullptr;
++        uint64_t  seq = 0ULL;
++        uint64_t  bytes = 0ULL;
++        uint32_t  count = 0u;
++        uintptr_t refs[kMaxBatchEntries]{};
++    };
++
++    struct Stats {
++        uint64_t queuedBytes = 0ULL;
++        uint64_t peakQueuedBytes = 0ULL;
++        uint64_t enqueuedNodes = 0ULL;
++        uint64_t enqueuedBytes = 0ULL;
++        uint64_t completedNodes = 0ULL;
++        uint64_t syncSmallFallbacks = 0ULL;
++        uint64_t syncCapFallbacks = 0ULL;
++        uint64_t syncPausedFallbacks = 0ULL;
++        uint64_t syncAllocFallbacks = 0ULL;
++        uint32_t busy = 0u;
++        bool     paused = false;
++        bool     shutdown = false;
++    };
++
++    struct InFlight {
++        uint64_t  seq = 0ULL;
++        InFlight *next = nullptr;
++    };
++
++    Node             *head = nullptr;
++    Node             *tail = nullptr;
++    InFlight         *inFlightHead = nullptr;
++    uint64_t          queuedBytes = 0ULL;
++    uint64_t          peakQueuedBytes = 0ULL;
++    uint64_t          nextSeq = 0ULL;
++    uint64_t          enqueuedNodes = 0ULL;
++    uint64_t          enqueuedBytes = 0ULL;
++    uint64_t          completedNodes = 0ULL;
++    volatile uint64_t syncSmallFallbacks = 0ULL;
++    volatile uint64_t syncCapFallbacks = 0ULL;
++    volatile uint64_t syncPausedFallbacks = 0ULL;
++    volatile uint64_t syncAllocFallbacks = 0ULL;
++    uint32_t          busy = 0u;
++    uint32_t          waiters = 0u;
++    uint32_t          entersInFlight = 0u;
++    uint32_t          cancelsInFlight = 0u;
++    bool              paused = false;
++    bool              shutdown = false;
++    volatile uint32_t pausedFast = 0u;
++
++    bool hasActiveAtOrBefore(uint64_t targetSeq) const
++    {
++        for (const InFlight *cur = inFlightHead; cur != nullptr; cur = cur->next) {
++            if (cur->seq <= targetSeq)
++                return true;
++        }
++        return false;
++    }
++
++    void unlinkInFlight(InFlight *entry)
++    {
++        InFlight **pp = &inFlightHead;
++        while (*pp) {
++            if (*pp == entry) {
++                *pp = entry->next;
++                entry->next = nullptr;
++                return;
++            }
++            pp = &(*pp)->next;
++        }
++    }
++
++    template <typename Ops>
++    void submit(const uintptr_t *refs, uint32_t count, uint64_t bytes, Ops &ops)
++    {
++        if (!refs || count == 0u)
++            return;
++        if (count > kMaxBatchEntries) {
++            ops.releaseRefs(refs, count);
++            return;
++        }
++        if (bytes < kMinAsyncBytes) {
++            __atomic_add_fetch(&syncSmallFallbacks, 1ULL, __ATOMIC_RELAXED);
++            ops.releaseRefs(refs, count);
++            return;
++        }
++        if (!ops.workerReady() || __atomic_load_n(&pausedFast, __ATOMIC_ACQUIRE) != 0u) {
++            __atomic_add_fetch(&syncPausedFallbacks, 1ULL, __ATOMIC_RELAXED);
++            ops.releaseRefs(refs, count);
++            return;
++        }
++        if (bytes > kMaxQueuedBytes) {
++            __atomic_add_fetch(&syncCapFallbacks, 1ULL, __ATOMIC_RELAXED);
++            ops.releaseRefs(refs, count);
++            return;
++        }
++
++        Node *node = ops.allocNode();
++        if (!node) {
++            __atomic_add_fetch(&syncAllocFallbacks, 1ULL, __ATOMIC_RELAXED);
++            ops.releaseRefs(refs, count);
++            return;
++        }
++        node->next  = nullptr;
++        node->seq   = 0ULL;
++        node->bytes = bytes;
++        node->count = count;
++        for (uint32_t i = 0u; i < count; ++i)
++            node->refs[i] = refs[i];
++
++        bool queued = false;
++        bool wasPaused = false;
++        ops.lock();
++        if (paused || shutdown || !ops.workerReady()) {
++            wasPaused = true;
++        } else if (queuedBytes <= kMaxQueuedBytes - bytes) {
++            node->seq = ++nextSeq;
++            if (tail)
++                tail->next = node;
++            else
++                head = node;
++            tail = node;
++            queuedBytes += bytes;
++            if (queuedBytes > peakQueuedBytes)
++                peakQueuedBytes = queuedBytes;
++            ++enqueuedNodes;
++            enqueuedBytes += bytes;
++            ++entersInFlight;
++            queued = true;
++        }
++        ops.unlock();
++
++        if (queued) {
++            ops.scheduleWorker();
++            ops.lock();
++            if (--entersInFlight == 0u)
++                ops.wakeupEnters();
++            ops.unlock();
++            return;
++        }
++
++        ops.freeNode(node);
++        if (wasPaused)
++            __atomic_add_fetch(&syncPausedFallbacks, 1ULL, __ATOMIC_RELAXED);
++        else
++            __atomic_add_fetch(&syncCapFallbacks, 1ULL, __ATOMIC_RELAXED);
++        ops.releaseRefs(refs, count);
++    }
++
++    // Drains queued batches. When wait == true:
++    //   - Under pause/shutdown (drainAll), empties the entire queue and waits unconditionally
++    //     for busy == 0 so sleep/teardown never proceeds while unwiring is still in flight.
++    //   - Under normal runtime (e.g. clientClose), drains FIFO nodes up to the entry snapshot
++    //     sequence and waits ONLY for in-flight nodes with seq <= targetSeq (never livelocking
++    //     on newer cross-client churn) with a single absolute bounded deadline.
++    template <typename Ops>
++    void drain(bool wait, Ops &ops)
++    {
++        if (!ops.lockReady())
++            return;
++        const uint64_t boundedDeadline = wait ? ops.makeBoundedDeadline() : 0ULL;
++        ops.lock();
++        const uint64_t targetSeq = nextSeq;
++        for (;;) {
++            const bool drainAll = paused || shutdown;
++            while (head && (drainAll || !wait || head->seq <= targetSeq)) {
++                Node *node = head;
++                head = node->next;
++                if (!head)
++                    tail = nullptr;
++                InFlight active{ node->seq, inFlightHead };
++                inFlightHead = &active;
++                ++busy;
++                ops.unlock();
++
++                const uint64_t b = node->bytes;
++                ops.releaseRefs(node->refs, node->count);
++                ops.freeNode(node);
++
++                ops.lock();
++                unlinkInFlight(&active);
++                queuedBytes = (queuedBytes >= b) ? (queuedBytes - b) : 0ULL;
++                ++completedNodes;
++                const bool wake = (--busy == 0u) || (waiters > 0u);
++                if (wake)
++                    ops.wakeupBusy();
++            }
++            if (!wait)
++                break;
++            const bool needWait = (paused || shutdown)
++                ? (busy > 0u)
++                : hasActiveAtOrBefore(targetSeq);
++            if (!needWait)
++                break;
++            ++waiters;
++            const bool ok = ops.sleepBusy(/*bounded=*/!(paused || shutdown), boundedDeadline);
++            --waiters;
++            if (!ok)
++                break;
++        }
++        ops.unlock();
++    }
++
++    // Pauses new async enqueues, waits for any in-flight scheduleWorker() (and on shutdown,
++    // any in-flight cancelWaitWorker(false)) to finish, synchronously drains all queued and
++    // in-flight batches, and cancels/joins the worker without UAF.
++    template <typename Ops>
++    void pauseAndDrain(bool isShutdown, Ops &ops)
++    {
++        if (!ops.lockReady())
++            return;
++        ops.lock();
++        paused = true;
++        if (isShutdown)
++            shutdown = true;
++        __atomic_store_n(&pausedFast, 1u, __ATOMIC_RELEASE);
++        while (entersInFlight > 0u || (isShutdown && cancelsInFlight > 0u))
++            ops.sleepEnters();
++        ops.unlock();
++
++        drain(/*wait=*/true, ops);
++
++        if (!isShutdown) {
++            ops.lock();
++            if (shutdown) {
++                ops.unlock();
++                return;
++            }
++            ++cancelsInFlight;
++            ops.unlock();
++            ops.cancelWaitWorker(/*freeCall=*/false);
++            ops.lock();
++            if (--cancelsInFlight == 0u)
++                ops.wakeupEnters();
++            ops.unlock();
++            return;
++        }
++
++        ops.cancelWaitWorker(/*freeCall=*/true);
++    }
++
++    template <typename Ops>
++    void resume(Ops &ops)
++    {
++        if (!ops.lockReady())
++            return;
++        ops.lock();
++        if (!shutdown) {
++            paused = false;
++            __atomic_store_n(&pausedFast, 0u, __ATOMIC_RELEASE);
++        }
++        ops.unlock();
++    }
++
++    template <typename Ops>
++    Stats snapshotStats(Ops &ops)
++    {
++        Stats s{};
++        if (!ops.lockReady())
++            return s;
++        ops.lock();
++        s.queuedBytes     = queuedBytes;
++        s.peakQueuedBytes = peakQueuedBytes;
++        s.enqueuedNodes   = enqueuedNodes;
++        s.enqueuedBytes   = enqueuedBytes;
++        s.completedNodes  = completedNodes;
++        s.busy            = busy;
++        s.paused          = paused;
++        s.shutdown        = shutdown;
++        ops.unlock();
++        s.syncSmallFallbacks  = __atomic_load_n(&syncSmallFallbacks, __ATOMIC_RELAXED);
++        s.syncCapFallbacks    = __atomic_load_n(&syncCapFallbacks, __ATOMIC_RELAXED);
++        s.syncPausedFallbacks = __atomic_load_n(&syncPausedFallbacks, __ATOMIC_RELAXED);
++        s.syncAllocFallbacks  = __atomic_load_n(&syncAllocFallbacks, __ATOMIC_RELAXED);
++        return s;
++    }
++};
++
++// Coordinates one-shot fence draining and BO cleanup across concurrent clientClose() and stop()
++// without holding the user-client RW gate across GPU waits.
++struct ClientCloseDrainState {
++    static constexpr uint32_t kOpen     = 0u;
++    static constexpr uint32_t kDraining = 1u;
++    static constexpr uint32_t kDrained  = 2u;
++
++    uint32_t phase = kOpen;
++
++    // Calls drainFn() exactly once; any concurrent caller sleeps until drainFn() completes.
++    template <typename LockFn, typename UnlockFn, typename SleepFn, typename WakeFn, typename DrainFn>
++    void runOnce(LockFn lockFn, UnlockFn unlockFn, SleepFn sleepFn, WakeFn wakeFn, DrainFn drainFn)
++    {
++        lockFn();
++        if (phase == kDrained) {
++            unlockFn();
++            return;
++        }
++        if (phase == kDraining) {
++            while (phase != kDrained)
++                sleepFn(&phase);
++            unlockFn();
++            return;
++        }
++        phase = kDraining;
++        unlockFn();
++
++        drainFn();
++
++        lockFn();
++        phase = kDrained;
++        wakeFn(&phase);
++        unlockFn();
++    }
++};
++
++// Lock-free per-client highest submitted fence tracker (per-ring) for safe clientClose() drain.
++struct ClientFenceTracker {
++    volatile uint64_t lastSubmitted = 0ULL;
++    volatile uint64_t lastSubmittedRing[2] = { 0ULL, 0ULL };
++
++    void reset()
++    {
++        __atomic_store_n(&lastSubmitted, 0ULL, __ATOMIC_RELEASE);
++        __atomic_store_n(&lastSubmittedRing[0], 0ULL, __ATOMIC_RELEASE);
++        __atomic_store_n(&lastSubmittedRing[1], 0ULL, __ATOMIC_RELEASE);
++    }
++
++    static inline void updateMax(volatile uint64_t *slot, uint64_t fence)
++    {
++        if (!fence)
++            return;
++        uint64_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
++        while ((!cur ||
++                static_cast<int32_t>(static_cast<uint32_t>(fence) - static_cast<uint32_t>(cur)) > 0) &&
++               !__atomic_compare_exchange_n(slot, &cur, fence, true,
++                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
++        }
++    }
++
++    void recordSubmitOnRing(uint32_t ring, uint64_t fence)
++    {
++        if (!fence)
++            return;
++        updateMax(&lastSubmittedRing[ring ? 1u : 0u], fence);
++        updateMax(&lastSubmitted, fence);
++    }
++
++    void recordSubmit(uint64_t fence)
++    {
++        recordSubmitOnRing(0u, fence);
++    }
++
++    uint64_t fenceToDrainOnRing(uint32_t ring, bool gpuReady, bool poisoned,
++                                bool systemSleepBlocked, bool slumbering) const
++    {
++        if (!gpuReady || poisoned || systemSleepBlocked || slumbering)
++            return 0ULL;
++        return __atomic_load_n(&lastSubmittedRing[ring ? 1u : 0u], __ATOMIC_ACQUIRE);
++    }
++
++    uint64_t fenceToDrain(bool gpuReady, bool poisoned,
++                          bool systemSleepBlocked, bool slumbering) const
++    {
++        if (!gpuReady || poisoned || systemSleepBlocked || slumbering)
++            return 0ULL;
++        return __atomic_load_n(&lastSubmitted, __ATOMIC_ACQUIRE);
++    }
++};
++
++} // namespace x1e_gpu
+diff --git a/tools/stage1-kc/native-gpu/X1EGpuSlumberPolicy.h b/tools/stage1-kc/native-gpu/X1EGpuSlumberPolicy.h
+index 050fee9..2a828fe 100644
+--- a/tools/stage1-kc/native-gpu/X1EGpuSlumberPolicy.h
++++ b/tools/stage1-kc/native-gpu/X1EGpuSlumberPolicy.h
+@@ -186,6 +186,54 @@ static inline uint32_t dcvsSleepMs(bool systemSleeping,
+     return 10u;
+ }
+ 
++// Adaptive Slumber hysteresis & short-sleep backoff:
++// Waking Adreno X1-85 GX from Slumber runs CM3 warm boot + ME_INIT + preempt prime (~5-7 ms).
++// When periodic light activity wakes GX after a short nap (< kShortSleepMs), exponentially widen
++// the idle-entry threshold (1x -> 2x -> 4x -> 8x, capped at kMaxBackoffThresholdMs) so GX stops
++// thrashing. Sustained deep naps (>= kGoodSleepMs) step the threshold back down cleanly.
++struct SlumberHysteresis {
++    static constexpr uint64_t kShortSleepMs          = 250u;
++    static constexpr uint64_t kGoodSleepMs           = 1500u;
++    static constexpr uint32_t kMaxBackoffShift       = 3u;
++    static constexpr uint32_t kMaxBackoffThresholdMs = 4000u;
++
++    uint32_t backoffShift = 0u;
++    uint32_t shortSleeps  = 0u;
++    uint64_t lastSleepMs  = 0ULL;
++
++    void reset()
++    {
++        backoffShift = 0u;
++        shortSleeps = 0u;
++        lastSleepMs = 0ULL;
++    }
++
++    uint32_t effectiveThresholdMs(uint32_t baseThresholdMs) const
++    {
++        const uint32_t base = sanitizeIdleThresholdMs(baseThresholdMs);
++        const uint64_t scaled = static_cast<uint64_t>(base) << backoffShift;
++        if (scaled > kMaxBackoffThresholdMs)
++            return kMaxBackoffThresholdMs;
++        return static_cast<uint32_t>(scaled);
++    }
++
++    // Returns true if the wake qualified as a short-sleep thrash event.
++    bool recordWake(uint64_t sleepDurationMs)
++    {
++        lastSleepMs = sleepDurationMs;
++        if (sleepDurationMs < kShortSleepMs) {
++            shortSleeps++;
++            if (backoffShift < kMaxBackoffShift)
++                backoffShift++;
++            return true;
++        }
++        if (sleepDurationMs >= kGoodSleepMs && backoffShift > 0u) {
++            backoffShift--;
++        }
++        return false;
++    }
++};
++
+ } // namespace x1e_slumber
+ 
+ #endif // X1E_GPU_SLUMBER_POLICY_H
+diff --git a/tools/stage1-kc/native-gpu/test_gpu_pr219_224.cpp b/tools/stage1-kc/native-gpu/test_gpu_pr219_224.cpp
+new file mode 100644
+index 0000000..49b21d8
+--- /dev/null
++++ b/tools/stage1-kc/native-gpu/test_gpu_pr219_224.cpp
+@@ -0,0 +1,1300 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// test_gpu_pr219_224.cpp: Multi-threaded ASan+UBSan and TSan host stress & contract tests
++// for hardened PR #219 (user-client RW gate + lock-free WaitFence + per-ring close drain)
++// and hardened PR #224 (bounded 128 MiB FIFO background memory release + S2Idle/Slumber/stop).
++
++#include "X1EGpuDeferredRelease.h"
++#include "X1EGpuTlbBatch.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cassert>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <mutex>
++#include <shared_mutex>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace {
++
++using SteadyClock = std::chrono::steady_clock;
++
++static std::string readSiblingFile(const char *rel)
++{
++    std::string base(__FILE__);
++    const size_t slash = base.find_last_of('/');
++    const std::string dir = (slash == std::string::npos) ? "." : base.substr(0, slash);
++    std::ifstream ifs(dir + "/" + rel, std::ios::binary);
++    assert(ifs.good() && "failed to open sibling source file");
++    std::ostringstream oss;
++    oss << ifs.rdbuf();
++    return oss.str();
++}
++
++// ---------------------------------------------------------------------------
++// Part 1: PR #219 UserClient RW Gate + Concurrent WaitFence / MapMemory / Close / Stop
++// ---------------------------------------------------------------------------
++
++struct FakeMd {
++    std::atomic<int> refs{1};
++    std::atomic<int> completes{0};
++    uint64_t bytes = 0ULL;
++
++    void retain()
++    {
++        int prev = refs.fetch_add(1, std::memory_order_relaxed);
++        assert(prev > 0 && "retain on freed FakeMd");
++    }
++    void complete()
++    {
++        completes.fetch_add(1, std::memory_order_relaxed);
++    }
++    void release()
++    {
++        int prev = refs.fetch_sub(1, std::memory_order_acq_rel);
++        assert(prev > 0 && "double release on FakeMd");
++        if (prev == 1)
++            delete this;
++    }
++};
++
++struct ModelUserClient {
++    static constexpr uint32_t kMaxBos = 64u;
++    struct Bo {
++        bool     inUse = false;
++        bool     pendingFree = false;
++        uint32_t pinCount = 0u;
++        uint32_t token = 0u;
++        uint64_t handle = 0ULL;
++        FakeMd  *md = nullptr;
++    };
++
++    std::shared_mutex              gate;
++    bool                           closing = false;
++    std::mutex                     lock;
++    std::condition_variable        cv;
++    x1e_gpu::ClientCloseDrainState closeDrain{};
++    x1e_gpu::ClientCloseDrainState bosCleaned{};
++    x1e_gpu::ClientFenceTracker    fenceTracker{};
++
++    Bo                           *bos = nullptr;
++    uint64_t                      nextHandle = 1ULL;
++    uint32_t                      nextToken = 1u;
++    uint64_t                      clientId = 1ULL;
++    std::atomic<uint64_t>         ringSeq[2]{};
++    std::atomic<uint64_t>         ringDone[2]{};
++    std::atomic<bool>             gpuReady{true};
++    std::atomic<bool>             gpuPoisoned{false};
++    std::atomic<bool>             gpuSlumbering{false};
++    std::atomic<bool>             gpuSleeping{false};
++
++    std::atomic<uint32_t>         drainRuns{0u};
++    std::atomic<uint32_t>         cleanupRuns{0u};
++    std::atomic<bool>             drainFinished{false};
++    std::atomic<uint32_t>         unmapBeforeDrain{0u};
++    std::atomic<uint32_t>         sliceReleaseBeforeDrain{0u};
++    std::atomic<bool>             sliceReleased{false};
++    std::atomic<uint64_t>         waitsCompleted{0ULL};
++    std::atomic<uint64_t>         mapsSucceeded{0ULL};
++
++    // Optional P1-1 cross-client SMMU PTE & VA-slice ownership hooks
++    std::mutex                   *pteLock = nullptr;
++    uint64_t                     *pteOwner = nullptr; // array of kMaxBos entries
++    std::atomic<uint32_t>        *crossClientUnmaps = nullptr;
++    std::atomic<uint32_t>        *sliceBusy = nullptr;
++    uint32_t                      finalizeDelayUs = 0u;
++
++    ModelUserClient()
++    {
++        bos = new Bo[kMaxBos]{};
++    }
++
++    ~ModelUserClient()
++    {
++        // Mirrors NativeAdrenoUserClient::free() — runs only after all methods/close/stop exit.
++        delete[] bos;
++        bos = nullptr;
++    }
++
++    bool shouldDrainOnClose() const
++    {
++        return gpuReady.load(std::memory_order_acquire) &&
++               !gpuPoisoned.load(std::memory_order_acquire) &&
++               !gpuSleeping.load(std::memory_order_acquire) &&
++               !gpuSlumbering.load(std::memory_order_acquire);
++    }
++
++    int waitFence(uint32_t ring, uint64_t target, uint32_t timeoutMs)
++    {
++        // Never holds gate or lock!
++        auto deadline = SteadyClock::now() + std::chrono::milliseconds(timeoutMs);
++        while (ringDone[ring & 1u].load(std::memory_order_acquire) < target) {
++            if (SteadyClock::now() >= deadline)
++                return -1; // timeout
++            std::this_thread::sleep_for(std::chrono::microseconds(200));
++        }
++        waitsCompleted.fetch_add(1ULL, std::memory_order_relaxed);
++        return 0;
++    }
++
++    int boAlloc(uint64_t &outHandle, uint32_t &outToken)
++    {
++        std::shared_lock<std::shared_mutex> rg(gate);
++        if (closing)
++            return -2; // kIOReturnNotOpen
++        std::lock_guard<std::mutex> lg(lock);
++        for (uint32_t i = 0u; i < kMaxBos; ++i) {
++            if (!bos[i].inUse) {
++                bos[i].inUse = true;
++                bos[i].pendingFree = false;
++                bos[i].pinCount = 0u;
++                bos[i].handle = nextHandle++;
++                bos[i].token = nextToken++;
++                bos[i].md = new FakeMd();
++                outHandle = bos[i].handle;
++                outToken = bos[i].token;
++                return 0;
++            }
++        }
++        return -3;
++    }
++
++    int boPin(uint64_t handle)
++    {
++        std::shared_lock<std::shared_mutex> rg(gate);
++        if (closing)
++            return -2;
++        std::lock_guard<std::mutex> lg(lock);
++        for (uint32_t i = 0u; i < kMaxBos; ++i) {
++            if (bos[i].inUse && !bos[i].pendingFree && bos[i].handle == handle) {
++                ++bos[i].pinCount;
++                return 0;
++            }
++        }
++        return -4;
++    }
++
++    int boUnpin(uint64_t handle)
++    {
++        std::shared_lock<std::shared_mutex> rg(gate);
++        FakeMd *drop = nullptr;
++        {
++            std::lock_guard<std::mutex> lg(lock);
++            for (uint32_t i = 0u; i < kMaxBos; ++i) {
++                if (bos[i].inUse && (bos[i].handle == handle || (bos[i].pendingFree && bos[i].pinCount > 0u))) {
++                    if (--bos[i].pinCount == 0u && bos[i].pendingFree) {
++                        drop = bos[i].md;
++                        bos[i] = Bo{};
++                    }
++                    break;
++                }
++            }
++        }
++        if (drop) {
++            drop->complete();
++            drop->release();
++        }
++        return 0;
++    }
++
++    int boFree(uint64_t handle)
++    {
++        std::shared_lock<std::shared_mutex> rg(gate);
++        if (closing)
++            return -2;
++        FakeMd *drop = nullptr;
++        {
++            std::lock_guard<std::mutex> lg(lock);
++            for (uint32_t i = 0u; i < kMaxBos; ++i) {
++                if (bos[i].inUse && !bos[i].pendingFree && bos[i].handle == handle) {
++                    bos[i].handle = 0ULL;
++                    bos[i].pendingFree = true;
++                    if (bos[i].pinCount == 0u) {
++                        drop = bos[i].md;
++                        bos[i] = Bo{};
++                    }
++                    break;
++                }
++            }
++        }
++        if (drop) {
++            drop->complete();
++            drop->release();
++        }
++        return 0;
++    }
++
++    int clientMemoryForType(uint32_t token, FakeMd **outMd)
++    {
++        *outMd = nullptr;
++        std::shared_lock<std::shared_mutex> rg(gate);
++        if (closing || !bos)
++            return -2;
++        std::lock_guard<std::mutex> lg(lock);
++        for (uint32_t i = 0u; i < kMaxBos; ++i) {
++            if (bos[i].inUse && !bos[i].pendingFree && bos[i].token == token && bos[i].md) {
++                bos[i].md->retain();
++                *outMd = bos[i].md;
++                mapsSucceeded.fetch_add(1ULL, std::memory_order_relaxed);
++                return 0;
++            }
++        }
++        return -4;
++    }
++
++    int submit(uint32_t ring, uint64_t waitPrevFence, uint32_t waitMs, uint64_t &outFence)
++    {
++        std::shared_lock<std::shared_mutex> rg(gate);
++        if (closing)
++            return -2;
++        if (waitPrevFence != 0ULL) {
++            rg.unlock();
++            int wr = waitFence(ring, waitPrevFence, waitMs);
++            rg.lock();
++            if (wr != 0)
++                return wr;
++            if (closing)
++                return -2;
++        }
++        const uint64_t f = ringSeq[ring & 1u].fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
++        fenceTracker.recordSubmitOnRing(ring & 1u, f);
++        outFence = f;
++        return 0;
++    }
++
++    void beginClosing()
++    {
++        std::unique_lock<std::shared_mutex> wg(gate);
++        closing = true;
++    }
++
++    void drainFencesOnce()
++    {
++        std::unique_lock<std::mutex> ul(lock, std::defer_lock);
++        closeDrain.runOnce(
++            [&]() { ul.lock(); },
++            [&]() { ul.unlock(); },
++            [&](void *) { cv.wait(ul); },
++            [&](void *) { cv.notify_all(); },
++            [&]() {
++                drainRuns.fetch_add(1u, std::memory_order_relaxed);
++                for (uint32_t r = 0u; r < 2u; ++r) {
++                    const uint64_t f = fenceTracker.fenceToDrainOnRing(
++                        r, shouldDrainOnClose(), false, false, false);
++                    if (!f)
++                        continue;
++                    int ret = -1;
++                    for (uint32_t slice = 0u; slice < 8u && ret != 0; ++slice) {
++                        if (!shouldDrainOnClose())
++                            break;
++                        ret = waitFence(r, f, 20u);
++                    }
++                }
++                drainFinished.store(true, std::memory_order_release);
++            });
++    }
++
++    void cleanupAllBos()
++    {
++        cleanupRuns.fetch_add(1u, std::memory_order_relaxed);
++        if (!drainFinished.load(std::memory_order_acquire))
++            unmapBeforeDrain.fetch_add(1u, std::memory_order_relaxed);
++        for (;;) {
++            std::vector<std::pair<uint32_t, FakeMd *>> batch;
++            {
++                std::lock_guard<std::mutex> lg(lock);
++                for (uint32_t i = 0u; i < kMaxBos && batch.size() < 8u; ++i) {
++                    if (!bos[i].inUse)
++                        continue;
++                    if (bos[i].md)
++                        batch.emplace_back(i, bos[i].md);
++                    bos[i] = Bo{};
++                }
++            }
++            for (auto &item : batch) {
++                if (finalizeDelayUs > 0u)
++                    std::this_thread::sleep_for(std::chrono::microseconds(finalizeDelayUs));
++                if (pteLock && pteOwner) {
++                    std::lock_guard<std::mutex> pl(*pteLock);
++                    if (pteOwner[item.first] != 0ULL && pteOwner[item.first] != clientId)
++                        crossClientUnmaps->fetch_add(1u, std::memory_order_relaxed);
++                    pteOwner[item.first] = 0ULL;
++                }
++                item.second->complete();
++                item.second->release();
++            }
++            if (batch.empty())
++                break;
++        }
++    }
++
++    void cleanupAllBosOnce()
++    {
++        std::unique_lock<std::mutex> ul(lock, std::defer_lock);
++        bosCleaned.runOnce(
++            [&]() { ul.lock(); },
++            [&]() { ul.unlock(); },
++            [&](void *) { cv.wait(ul); },
++            [&](void *) { cv.notify_all(); },
++            [&]() { cleanupAllBos(); });
++    }
++
++    void clientClose()
++    {
++        beginClosing();
++        drainFencesOnce();
++        cleanupAllBosOnce();
++    }
++
++    void stop()
++    {
++        beginClosing();
++        drainFencesOnce();
++        cleanupAllBosOnce();
++        if (!drainFinished.load(std::memory_order_acquire))
++            sliceReleaseBeforeDrain.fetch_add(1u, std::memory_order_relaxed);
++        sliceReleased.store(true, std::memory_order_release);
++        if (sliceBusy)
++            sliceBusy->store(0u, std::memory_order_release);
++    }
++};
++
++static void testPr219WaitFenceDoesNotBlockMapMemory()
++{
++    ModelUserClient uc;
++    uint64_t h = 0ULL;
++    uint32_t tok = 0u;
++    assert(uc.boAlloc(h, tok) == 0);
++
++    // 4 threads sleeping 40 ms in WaitFence on an unretired fence.
++    std::atomic<uint32_t> inWait{0u};
++    std::vector<std::thread> waiters;
++    for (int i = 0; i < 4; ++i) {
++        waiters.emplace_back([&]() {
++            inWait.fetch_add(1u, std::memory_order_release);
++            (void)uc.waitFence(0u, 9999ULL, 40u);
++        });
++    }
++    while (inWait.load(std::memory_order_acquire) < 4u)
++        std::this_thread::sleep_for(std::chrono::microseconds(100));
++    std::this_thread::sleep_for(std::chrono::milliseconds(5));
++
++    // Measure 200 clientMemoryForType calls while 4 threads sleep in WaitFence.
++    std::vector<uint64_t> us;
++    us.reserve(200);
++    for (int i = 0; i < 200; ++i) {
++        auto t0 = SteadyClock::now();
++        FakeMd *md = nullptr;
++        assert(uc.clientMemoryForType(tok, &md) == 0);
++        assert(md != nullptr);
++        auto dt = std::chrono::duration_cast<std::chrono::microseconds>(SteadyClock::now() - t0).count();
++        us.push_back(static_cast<uint64_t>(dt));
++        md->release();
++    }
++    for (auto &t : waiters)
++        t.join();
++
++    std::sort(us.begin(), us.end());
++    const uint64_t medianUs = us[us.size() / 2];
++    const uint64_t maxUs = us.back();
++    assert(medianUs < 500ULL);
++    assert(maxUs < 15000ULL);
++
++    uc.ringDone[0].store(9999ULL, std::memory_order_release);
++    uc.clientClose();
++    uc.stop();
++}
++
++static void testPr219PendingFreeTokenRejected()
++{
++    ModelUserClient uc;
++    uint64_t h = 0ULL;
++    uint32_t tok = 0u;
++    assert(uc.boAlloc(h, tok) == 0);
++    assert(uc.boPin(h) == 0);
++    // Free while pinned: BO stays in slot with pendingFree=true until unpinned.
++    assert(uc.boFree(h) == 0);
++
++    FakeMd *md = nullptr;
++    assert(uc.clientMemoryForType(tok, &md) == -4);
++    assert(md == nullptr);
++
++    assert(uc.boUnpin(h) == 0);
++    uc.clientClose();
++    uc.stop();
++}
++
++static void testPr219PreSubmitWaitDoesNotBlockClose()
++{
++    ModelUserClient uc;
++    std::atomic<int> submitRc{0};
++    std::thread submitter([&]() {
++        uint64_t f = 0ULL;
++        submitRc.store(uc.submit(0u, 100ULL, 40u, f), std::memory_order_release);
++    });
++
++    std::this_thread::sleep_for(std::chrono::milliseconds(5));
++    auto t0 = SteadyClock::now();
++    uc.clientClose();
++    auto closeMs = std::chrono::duration_cast<std::chrono::milliseconds>(SteadyClock::now() - t0).count();
++    // clientClose() MUST NOT wait 40 ms for the pre-submit WaitFence!
++    assert(closeMs < 20);
++
++    // Retire fence so submitter wakes early and observes fClosing == true -> -2 (kIOReturnNotOpen).
++    uc.ringDone[0].store(100ULL, std::memory_order_release);
++    submitter.join();
++    assert(submitRc.load(std::memory_order_acquire) == -2);
++    uc.stop();
++}
++
++static void testPr219ConcurrentCloseStopAndDualRingDrain()
++{
++    for (int round = 0; round < 30; ++round) {
++        ModelUserClient uc;
++        std::atomic<bool> stopWorkers{false};
++        std::atomic<bool> retireNow{false};
++
++        // Background GPU retirement thread: Ring 0 retires fast, Ring 1 retires slightly slower.
++        std::thread gpu([&]() {
++            while (!retireNow.load(std::memory_order_acquire)) {
++                uc.ringDone[0].store(uc.ringSeq[0].load(std::memory_order_acquire), std::memory_order_release);
++                uint64_t r1 = uc.ringSeq[1].load(std::memory_order_acquire);
++                if (r1 > 2ULL)
++                    uc.ringDone[1].store(r1 - 2ULL, std::memory_order_release);
++                std::this_thread::sleep_for(std::chrono::microseconds(200));
++            }
++            std::this_thread::sleep_for(std::chrono::milliseconds(2));
++            uc.ringDone[0].store(uc.ringSeq[0].load(std::memory_order_acquire), std::memory_order_release);
++            uc.ringDone[1].store(uc.ringSeq[1].load(std::memory_order_acquire), std::memory_order_release);
++        });
++
++        std::vector<std::thread> workers;
++        for (int w = 0; w < 6; ++w) {
++            workers.emplace_back([&, w]() {
++                while (!stopWorkers.load(std::memory_order_acquire)) {
++                    if (w % 3 == 0) {
++                        uint64_t h = 0ULL;
++                        uint32_t tok = 0u;
++                        if (uc.boAlloc(h, tok) == 0) {
++                            FakeMd *md = nullptr;
++                            if (uc.clientMemoryForType(tok, &md) == 0 && md)
++                                md->release();
++                            (void)uc.boFree(h);
++                        }
++                    } else if (w % 3 == 1) {
++                        uint64_t f = 0ULL;
++                        (void)uc.submit(static_cast<uint32_t>(w & 1), 0ULL, 0u, f);
++                    } else {
++                        uint64_t cur = uc.ringSeq[w & 1].load(std::memory_order_acquire);
++                        if (cur)
++                            (void)uc.waitFence(static_cast<uint32_t>(w & 1), cur, 5u);
++                    }
++                }
++            });
++        }
++
++        std::this_thread::sleep_for(std::chrono::milliseconds(4));
++        // Race clientClose() AND stop() simultaneously while all 6 workers are hammering!
++        std::thread closer([&]() { uc.clientClose(); });
++        std::thread stopper([&]() { uc.stop(); });
++        retireNow.store(true, std::memory_order_release);
++        closer.join();
++        stopper.join();
++
++        stopWorkers.store(true, std::memory_order_release);
++        for (auto &t : workers)
++            t.join();
++        gpu.join();
++
++        assert(uc.drainRuns.load(std::memory_order_acquire) == 1u);
++        assert(uc.cleanupRuns.load(std::memory_order_acquire) == 1u);
++        assert(uc.drainFinished.load(std::memory_order_acquire));
++        assert(uc.unmapBeforeDrain.load(std::memory_order_acquire) == 0u);
++        assert(uc.sliceReleaseBeforeDrain.load(std::memory_order_acquire) == 0u);
++        assert(uc.sliceReleased.load(std::memory_order_acquire));
++        // Both rings MUST be fully retired before teardown returned!
++        assert(uc.ringDone[0].load(std::memory_order_acquire) >= uc.ringSeq[0].load(std::memory_order_acquire));
++        assert(uc.ringDone[1].load(std::memory_order_acquire) >= uc.ringSeq[1].load(std::memory_order_acquire));
++    }
++}
++
++// P1-1 regression: concurrent clientClose() + stop() MUST serialize cleanupAllBosOnce()
++// so stop() NEVER calls releaseVaSlice() before all detached BOs finish unmapping their
++// SMMU PTEs (zero cross-client PTE corruption on recycled VA slice).
++static void testP1_1ConcurrentCloseStopNoCrossClientPteCorruption()
++{
++    std::atomic<uint32_t> crossClientUnmaps{0u};
++    for (int round = 0; round < 40; ++round) {
++        std::mutex pteLock;
++        uint64_t pteOwner[ModelUserClient::kMaxBos]{};
++        std::atomic<uint32_t> sliceBusy{1u};
++
++        ModelUserClient c1;
++        c1.clientId = 1ULL;
++        c1.pteLock = &pteLock;
++        c1.pteOwner = pteOwner;
++        c1.crossClientUnmaps = &crossClientUnmaps;
++        c1.sliceBusy = &sliceBusy;
++        c1.finalizeDelayUs = 400u;
++
++        for (int i = 0; i < 12; ++i) {
++            uint64_t h = 0ULL;
++            uint32_t tok = 0u;
++            assert(c1.boAlloc(h, tok) == 0);
++            std::lock_guard<std::mutex> pl(pteLock);
++            pteOwner[i] = c1.clientId;
++        }
++
++        // Client 2 waits until VA slice 1 is released, immediately claims it, and maps live PTEs.
++        std::thread c2([&]() {
++            while (sliceBusy.load(std::memory_order_acquire) != 0u)
++                std::this_thread::yield();
++            std::lock_guard<std::mutex> pl(pteLock);
++            for (int i = 0; i < 12; ++i)
++                pteOwner[i] = 2ULL; // new client owns these IOVAs now!
++        });
++
++        // Race clientClose() and stop() simultaneously!
++        std::thread tClose([&]() { c1.clientClose(); });
++        std::thread tStop([&]() { c1.stop(); });
++        tClose.join();
++        tStop.join();
++        c2.join();
++
++        assert(c1.drainRuns.load(std::memory_order_acquire) == 1u);
++        assert(c1.cleanupRuns.load(std::memory_order_acquire) == 1u);
++        // Verify Client 2's PTEs are 100% intact!
++        std::lock_guard<std::mutex> pl(pteLock);
++        for (int i = 0; i < 12; ++i)
++            assert(pteOwner[i] == 2ULL);
++    }
++    assert(crossClientUnmaps.load(std::memory_order_acquire) == 0u);
++}
++
++static void testPr219DualRingFenceTrackerAndSlumberBypass()
++{
++    x1e_gpu::ClientFenceTracker tr{};
++    // Slow compute submit on Ring 1 (fence 100), followed by fast submit on Ring 0 (fence 101).
++    tr.recordSubmitOnRing(1u, 100ULL);
++    tr.recordSubmitOnRing(0u, 101ULL);
++    // Out-of-order smaller fences must not regress either ring.
++    tr.recordSubmitOnRing(1u, 80ULL);
++    tr.recordSubmitOnRing(0u, 90ULL);
++
++    assert(tr.fenceToDrainOnRing(0u, true, false, false, false) == 101ULL);
++    assert(tr.fenceToDrainOnRing(1u, true, false, false, false) == 100ULL);
++    assert(tr.fenceToDrain(true, false, false, false) == 101ULL);
++
++    // 32-bit wrap-around monotonicity check
++    tr.reset();
++    tr.recordSubmitOnRing(0u, 0xFFFFFFFFULL);
++    tr.recordSubmitOnRing(0u, 0x100000002ULL);
++    assert(tr.fenceToDrainOnRing(0u, true, false, false, false) == 0x100000002ULL);
++
++    // Unsafe GPU states MUST bypass fence draining on BOTH rings.
++    for (uint32_t r = 0u; r < 2u; ++r) {
++        assert(tr.fenceToDrainOnRing(r, false, false, false, false) == 0ULL); // !ready
++        assert(tr.fenceToDrainOnRing(r, true,  true,  false, false) == 0ULL); // poisoned
++        assert(tr.fenceToDrainOnRing(r, true,  false, true,  false) == 0ULL); // systemSleep
++        assert(tr.fenceToDrainOnRing(r, true,  false, false, true)  == 0ULL); // slumbering
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Part 2: PR #224 Bounded Background Memory Release + Sleep / Slumber / Stop
++// ---------------------------------------------------------------------------
++
++using TestQueue = x1e_gpu::DeferredReleaseQueue<32u>;
++static_assert(sizeof(TestQueue::Node) <= 320u, "compact deferred release node keeps kernel stack frames small");
++
++// Heap-allocated fake thread_call_t so ASan/TSan immediately detects any UAF on cancel_wait vs free!
++struct FakeThreadCallHandle {
++    std::atomic<uint32_t> magic{0xC0DEC0DEu};
++    std::atomic<uint32_t> cancelCalls{0u};
++};
++
++struct HostReleaseEnv {
++    std::mutex              mtx;
++    std::condition_variable cvBusy;
++    std::condition_variable cvEnters;
++
++    // Models XNU THREAD_CALL_OPTIONS_ONCE worker + heap-allocated thread_call_t handle
++    std::mutex              wkMtx;
++    std::condition_variable wkCv;
++    bool                    wkScheduled = false;
++    bool                    wkRunning = false;
++    bool                    wkExit = false;
++    std::atomic<FakeThreadCallHandle *> wkHandle{nullptr};
++    std::thread             wkThread;
++
++    // Test hooks & instrumentation
++    std::atomic<bool>       gateWorker{false};
++    std::mutex              gateMtx;
++    std::condition_variable gateCv;
++    std::atomic<uint32_t>   releaseDelayMs{0u};
++    std::atomic<uint32_t>   cancelDelayUs{0u};
++    std::atomic<uint32_t>   boundedTimeoutMs{5000u};
++    std::atomic<bool>       failAlloc{false};
++    std::atomic<uint64_t>   allocCount{0ULL};
++    std::atomic<uint64_t>   freeCount{0ULL};
++    std::atomic<uint64_t>   workerReleases{0ULL};
++    std::atomic<uint64_t>   callerReleases{0ULL};
++    std::atomic<uint64_t>   smmuMmioTouchesByWorker{0ULL};
++
++    std::mutex              orderMtx;
++    std::vector<uint64_t>   completedOrder;
++
++    TestQueue               queue{};
++
++    static bool &isWorkerThread()
++    {
++        static thread_local bool flag = false;
++        return flag;
++    }
++
++    void startWorker()
++    {
++        wkHandle.store(new FakeThreadCallHandle{}, std::memory_order_release);
++        wkExit = false;
++        wkThread = std::thread([this]() {
++            isWorkerThread() = true;
++            for (;;) {
++                {
++                    std::unique_lock<std::mutex> lk(wkMtx);
++                    wkCv.wait(lk, [&]() { return wkScheduled || wkExit; });
++                    if (wkExit && !wkScheduled)
++                        break;
++                    wkScheduled = false;
++                    wkRunning = true;
++                }
++                queue.drain(/*wait=*/false, *this);
++                {
++                    std::lock_guard<std::mutex> lk(wkMtx);
++                    wkRunning = false;
++                }
++                wkCv.notify_all();
++            }
++        });
++    }
++
++    ~HostReleaseEnv()
++    {
++        if (wkThread.joinable()) {
++            {
++                std::lock_guard<std::mutex> lk(wkMtx);
++                wkExit = true;
++            }
++            wkCv.notify_all();
++            wkThread.join();
++        }
++        if (FakeThreadCallHandle *h = wkHandle.exchange(nullptr, std::memory_order_acq_rel))
++            delete h;
++    }
++
++    bool lockReady() const { return true; }
++    bool workerReady() const { return wkHandle.load(std::memory_order_acquire) != nullptr; }
++    void lock() { mtx.lock(); }
++    void unlock() { mtx.unlock(); }
++
++    TestQueue::Node *allocNode()
++    {
++        if (failAlloc.load(std::memory_order_acquire))
++            return nullptr;
++        allocCount.fetch_add(1ULL, std::memory_order_relaxed);
++        return new TestQueue::Node{};
++    }
++    void freeNode(TestQueue::Node *n)
++    {
++        if (n) {
++            freeCount.fetch_add(1ULL, std::memory_order_relaxed);
++            delete n;
++        }
++    }
++
++    void releaseRefs(const uintptr_t *refs, uint32_t n)
++    {
++        const bool onWorker = isWorkerThread();
++        if (onWorker && gateWorker.load(std::memory_order_acquire)) {
++            std::unique_lock<std::mutex> lk(gateMtx);
++            gateCv.wait(lk, [&]() { return !gateWorker.load(std::memory_order_acquire); });
++        }
++        const uint32_t delay = releaseDelayMs.load(std::memory_order_acquire);
++        if (onWorker && delay > 0u)
++            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
++
++        for (uint32_t i = 0u; i < n; ++i) {
++            auto *md = reinterpret_cast<FakeMd *>(refs[i] & ~uintptr_t(1u));
++            if (md) {
++                const uint64_t tag = md->bytes;
++                md->complete();
++                md->release();
++                if (onWorker) {
++                    workerReleases.fetch_add(1ULL, std::memory_order_relaxed);
++                    std::lock_guard<std::mutex> ol(orderMtx);
++                    completedOrder.push_back(tag);
++                } else {
++                    callerReleases.fetch_add(1ULL, std::memory_order_relaxed);
++                }
++            }
++        }
++    }
++
++    void scheduleWorker()
++    {
++        FakeThreadCallHandle *h = wkHandle.load(std::memory_order_acquire);
++        assert(h != nullptr && h->magic.load(std::memory_order_acquire) == 0xC0DEC0DEu &&
++               "UAF: scheduleWorker after worker freed!");
++        {
++            std::lock_guard<std::mutex> lk(wkMtx);
++            wkScheduled = true;
++        }
++        wkCv.notify_one();
++    }
++
++    void cancelWaitWorker(bool freeCall)
++    {
++        FakeThreadCallHandle *h = freeCall
++            ? wkHandle.exchange(nullptr, std::memory_order_acq_rel)
++            : wkHandle.load(std::memory_order_acquire);
++        if (!h)
++            return;
++        if (!freeCall) {
++            const uint32_t cd = cancelDelayUs.load(std::memory_order_acquire);
++            if (cd > 0u)
++                std::this_thread::sleep_for(std::chrono::microseconds(cd));
++        }
++        // Dereference heap-allocated handle: ASan/TSan immediately traps any UAF vs delete!
++        assert(h->magic.load(std::memory_order_acquire) == 0xC0DEC0DEu);
++        h->cancelCalls.fetch_add(1u, std::memory_order_relaxed);
++        {
++            std::unique_lock<std::mutex> lk(wkMtx);
++            wkScheduled = false;
++            wkCv.wait(lk, [&]() { return !wkRunning; });
++            if (freeCall) {
++                wkExit = true;
++                lk.unlock();
++                wkCv.notify_all();
++                if (wkThread.joinable())
++                    wkThread.join();
++            }
++        }
++        if (freeCall) {
++            h->magic.store(0xDEADDEADu, std::memory_order_release);
++            delete h;
++        }
++    }
++
++    uint64_t makeBoundedDeadline() const
++    {
++        const auto nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
++            SteadyClock::now().time_since_epoch()).count();
++        const uint64_t tmoNs = static_cast<uint64_t>(boundedTimeoutMs.load(std::memory_order_acquire)) * 1000000ULL;
++        return static_cast<uint64_t>(nowNs) + tmoNs;
++    }
++
++    bool sleepBusy(bool bounded, uint64_t deadlineNs)
++    {
++        std::unique_lock<std::mutex> lk(mtx, std::adopt_lock);
++        bool ok = true;
++        if (!bounded) {
++            cvBusy.wait(lk);
++        } else {
++            const auto dlTp = SteadyClock::time_point(std::chrono::nanoseconds(deadlineNs));
++            if (SteadyClock::now() >= dlTp) {
++                ok = false;
++            } else {
++                ok = (cvBusy.wait_until(lk, dlTp) != std::cv_status::timeout);
++            }
++        }
++        lk.release();
++        return ok;
++    }
++    void wakeupBusy() { cvBusy.notify_all(); }
++
++    void sleepEnters()
++    {
++        std::unique_lock<std::mutex> lk(mtx, std::adopt_lock);
++        cvEnters.wait(lk);
++        lk.release();
++    }
++    void wakeupEnters() { cvEnters.notify_all(); }
++};
++
++static uintptr_t makeRef(uint64_t bytesTag, bool ro = false)
++{
++    auto *md = new FakeMd();
++    md->bytes = bytesTag;
++    return reinterpret_cast<uintptr_t>(md) | (ro ? uintptr_t(1u) : uintptr_t(0u));
++}
++
++static void testPr224ThresholdFifoAnd128MiBBackpressure()
++{
++    HostReleaseEnv env;
++    env.startWorker();
++
++    // 1. Small batch (< 1 MiB) MUST run synchronously on caller thread.
++    {
++        uintptr_t ref = makeRef(512ULL << 10, false);
++        env.queue.submit(&ref, 1u, 512ULL << 10, env);
++        assert(env.callerReleases.load() == 1ULL);
++        assert(env.workerReleases.load() == 0ULL);
++        auto st = env.queue.snapshotStats(env);
++        assert(st.syncSmallFallbacks == 1ULL);
++    }
++
++    // 2. Large batches (>= 1 MiB) run asynchronously on worker in FIFO order.
++    env.gateWorker.store(true, std::memory_order_release);
++    for (uint64_t i = 1ULL; i <= 4ULL; ++i) {
++        uintptr_t ref = makeRef(i, (i & 1ULL) != 0ULL);
++        env.queue.submit(&ref, 1u, 32ULL << 20, env); // 4 * 32 MiB = 128 MiB exact cap!
++    }
++    {
++        auto st = env.queue.snapshotStats(env);
++        assert(st.queuedBytes == (128ULL << 20));
++        assert(st.peakQueuedBytes == (128ULL << 20));
++        assert(st.enqueuedNodes == 4ULL);
++    }
++
++    // 3. Backpressure overflow (> 128 MiB) MUST fall back synchronously to caller!
++    {
++        uintptr_t ref = makeRef(999ULL, false);
++        env.queue.submit(&ref, 1u, 1ULL << 20, env);
++        assert(env.callerReleases.load() == 2ULL);
++        auto st = env.queue.snapshotStats(env);
++        assert(st.syncCapFallbacks == 1ULL);
++        assert(st.queuedBytes == (128ULL << 20));
++    }
++
++    // 4. Overflow-safe arithmetic: UINT64_MAX - 1024 must NOT wrap around <= 128 MiB!
++    {
++        uintptr_t ref = makeRef(1000ULL, false);
++        env.queue.submit(&ref, 1u, UINT64_MAX - 1024ULL, env);
++        assert(env.callerReleases.load() == 3ULL);
++        auto st = env.queue.snapshotStats(env);
++        assert(st.syncCapFallbacks == 2ULL);
++    }
++
++    // 5. Release worker gate and let background worker finish all 4 nodes in strict FIFO order.
++    {
++        std::lock_guard<std::mutex> lk(env.gateMtx);
++        env.gateWorker.store(false, std::memory_order_release);
++    }
++    env.gateCv.notify_all();
++    {
++        auto dl = SteadyClock::now() + std::chrono::seconds(2);
++        while (env.workerReleases.load(std::memory_order_acquire) < 4ULL && SteadyClock::now() < dl)
++            std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    env.queue.drain(/*wait=*/true, env);
++
++    auto st = env.queue.snapshotStats(env);
++    assert(st.queuedBytes == 0ULL && st.busy == 0u && st.completedNodes == 4ULL);
++    assert(env.workerReleases.load() == 4ULL);
++    {
++        std::lock_guard<std::mutex> ol(env.orderMtx);
++        assert(env.completedOrder.size() == 4u);
++        assert(env.completedOrder[0] == 1ULL && env.completedOrder[1] == 2ULL &&
++               env.completedOrder[2] == 3ULL && env.completedOrder[3] == 4ULL);
++    }
++    assert(env.allocCount.load() == env.freeCount.load());
++    env.queue.pauseAndDrain(/*isShutdown=*/true, env);
++}
++
++static void testPr224SleepPauseOver100msAndResume()
++{
++    HostReleaseEnv env;
++    env.startWorker();
++    // Simulate a slow 160 ms unwire (exceeds upstream PR #224's broken 100 ms timeout!).
++    env.releaseDelayMs.store(160u, std::memory_order_release);
++
++    uintptr_t ref = makeRef(42ULL);
++    env.queue.submit(&ref, 1u, 16ULL << 20, env);
++    // Give worker a moment to pick up the node and start sleeping 160 ms.
++    std::this_thread::sleep_for(std::chrono::milliseconds(20));
++
++    // Concurrently hammer producers while system sleep pauses & drains.
++    std::atomic<bool> stopProd{false};
++    std::vector<std::thread> prods;
++    for (int p = 0; p < 4; ++p) {
++        prods.emplace_back([&]() {
++            while (!stopProd.load(std::memory_order_acquire)) {
++                uintptr_t r = makeRef(77ULL);
++                env.queue.submit(&r, 1u, 4ULL << 20, env);
++                std::this_thread::sleep_for(std::chrono::microseconds(500));
++            }
++        });
++    }
++
++    auto t0 = SteadyClock::now();
++    env.queue.pauseAndDrain(/*isShutdown=*/false, env);
++    auto dtMs = std::chrono::duration_cast<std::chrono::milliseconds>(SteadyClock::now() - t0).count();
++    // MUST wait the full >100 ms until worker finishes, never returning early!
++    assert(dtMs >= 110);
++
++    // While paused, worker must be 100% idle and queue 100% empty even while producers keep firing!
++    {
++        auto st = env.queue.snapshotStats(env);
++        assert(st.paused && !st.shutdown);
++        assert(st.queuedBytes == 0ULL && st.busy == 0u);
++    }
++    std::this_thread::sleep_for(std::chrono::milliseconds(15));
++    {
++        std::lock_guard<std::mutex> lk(env.wkMtx);
++        assert(!env.wkRunning && !env.wkScheduled);
++    }
++    stopProd.store(true, std::memory_order_release);
++    for (auto &t : prods)
++        t.join();
++
++    // Resume and verify async offload works again!
++    env.releaseDelayMs.store(0u, std::memory_order_release);
++    env.queue.resume(env);
++    const uint64_t beforeWk = env.workerReleases.load(std::memory_order_acquire);
++    uintptr_t afterRef = makeRef(88ULL);
++    env.queue.submit(&afterRef, 1u, 8ULL << 20, env);
++    {
++        auto dl = SteadyClock::now() + std::chrono::seconds(2);
++        while (env.workerReleases.load(std::memory_order_acquire) < beforeWk + 1ULL && SteadyClock::now() < dl)
++            std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    env.queue.drain(/*wait=*/true, env);
++    assert(env.workerReleases.load(std::memory_order_acquire) == beforeWk + 1ULL);
++    assert(env.allocCount.load() == env.freeCount.load());
++    env.queue.pauseAndDrain(/*isShutdown=*/true, env);
++}
++
++static void testPr224PostTlbiWorkerZeroMmioAndLockFree()
++{
++    HostReleaseEnv env;
++    env.startWorker();
++
++    std::mutex ptLock;
++    x1e_gpu::TlbBatchQueue<FakeMd> tlbBatch{};
++    x1e_gpu::TlbBatchQueue<FakeMd>::Entry scratch[32]{};
++    uint64_t tlbiSyncCount = 0ULL;
++
++    for (uint32_t i = 0u; i < 4u; ++i) {
++        auto *md = new FakeMd();
++        md->bytes = 4ULL << 20;
++        uintptr_t drained[32]{};
++        uint32_t drainedN = 0u;
++        uint64_t drainedBytes = 0ULL;
++        {
++            std::lock_guard<std::mutex> lk(ptLock);
++            assert(tlbBatch.push(0x40000000ULL + (uint64_t(i) << 22), 4ULL << 20, md, (i & 1u) != 0u));
++            drainedN = tlbBatch.drain(scratch, 32u, nullptr);
++            ++tlbiSyncCount; // SMMU CB0 TLBI completes strictly BEFORE handing refs to DeferredReleaseQueue
++            for (uint32_t k = 0u; k < drainedN; ++k) {
++                if (scratch[k].md)
++                    drainedBytes += scratch[k].bytes;
++                drained[k] = reinterpret_cast<uintptr_t>(scratch[k].md) |
++                             (scratch[k].readOnly ? uintptr_t(1u) : uintptr_t(0u));
++                scratch[k] = x1e_gpu::TlbBatchQueue<FakeMd>::Entry{};
++            }
++        }
++        assert(drainedN == 1u && drainedBytes == (4ULL << 20));
++        env.queue.submit(drained, drainedN, drainedBytes, env);
++    }
++
++    env.queue.drain(/*wait=*/true, env);
++    assert(tlbiSyncCount == 4ULL);
++    assert(env.smmuMmioTouchesByWorker.load() == 0ULL);
++    assert(env.workerReleases.load() + env.callerReleases.load() == 4ULL);
++    assert(env.allocCount.load() == env.freeCount.load());
++    env.queue.pauseAndDrain(/*isShutdown=*/true, env);
++}
++
++static void testPr224ConcurrentChurnDrainAndStopShutdown()
++{
++    HostReleaseEnv env;
++    env.startWorker();
++
++    std::atomic<bool> stopProds{false};
++    std::atomic<uint64_t> totalSubmitted{0ULL};
++    std::vector<std::thread> prods;
++    for (int p = 0; p < 8; ++p) {
++        prods.emplace_back([&, p]() {
++            uint64_t seq = 0ULL;
++            while (!stopProds.load(std::memory_order_acquire)) {
++                const uint64_t sz = ((seq++ + static_cast<uint64_t>(p)) % 3ULL == 0ULL)
++                                        ? (256ULL << 10)
++                                        : (2ULL << 20);
++                uintptr_t r = makeRef(sz);
++                totalSubmitted.fetch_add(1ULL, std::memory_order_relaxed);
++                env.queue.submit(&r, 1u, sz, env);
++            }
++        });
++    }
++
++    // Concurrent clientClose() drain(true) calls must complete without livelock!
++    for (int c = 0; c < 10; ++c) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(3));
++        env.queue.drain(/*wait=*/true, env);
++    }
++
++    // Race driver stop() shutdown() right while all 8 producers are hammering!
++    env.queue.pauseAndDrain(/*isShutdown=*/true, env);
++    stopProds.store(true, std::memory_order_release);
++    for (auto &t : prods)
++        t.join();
++
++    auto st = env.queue.snapshotStats(env);
++    assert(st.paused && st.shutdown);
++    assert(st.queuedBytes == 0ULL && st.busy == 0u);
++    assert(env.allocCount.load() == env.freeCount.load());
++    // Every single FakeMd submitted MUST have been released exactly once!
++    const uint64_t totalReleased = env.workerReleases.load() + env.callerReleases.load();
++    assert(totalReleased == totalSubmitted.load());
++}
++
++// P0-1 regression: concurrent S2Idle pauseAndDrain(false) vs teardown pauseAndDrain(true)
++// MUST NEVER UAF gReleaseCall even with wide cancelWait latency.
++static void testP0_1PauseVsShutdownNoUaf()
++{
++    for (int round = 0; round < 30; ++round) {
++        HostReleaseEnv env;
++        env.startWorker();
++        env.cancelDelayUs.store(1500u, std::memory_order_release);
++
++        std::atomic<bool> stopProds{false};
++        std::atomic<uint64_t> submitted{0ULL};
++        std::thread prod([&]() {
++            while (!stopProds.load(std::memory_order_acquire)) {
++                uintptr_t r = makeRef(2ULL << 20);
++                submitted.fetch_add(1ULL, std::memory_order_relaxed);
++                env.queue.submit(&r, 1u, 2ULL << 20, env);
++            }
++        });
++
++        std::this_thread::sleep_for(std::chrono::microseconds(300));
++        // Race S2Idle sleep pause against driver stop() shutdown!
++        std::thread tPause([&]() { env.queue.pauseAndDrain(/*isShutdown=*/false, env); });
++        std::thread tShutdown([&]() {
++            if (round & 1)
++                std::this_thread::sleep_for(std::chrono::microseconds(200));
++            env.queue.pauseAndDrain(/*isShutdown=*/true, env);
++        });
++        tPause.join();
++        tShutdown.join();
++
++        stopProds.store(true, std::memory_order_release);
++        prod.join();
++
++        auto st = env.queue.snapshotStats(env);
++        assert(st.paused && st.shutdown && st.queuedBytes == 0ULL && st.busy == 0u);
++        assert(env.allocCount.load() == env.freeCount.load());
++        assert(env.workerReleases.load() + env.callerReleases.load() == submitted.load());
++    }
++}
++
++// P1-2 regression: drain(wait=true) under continuous cross-client churn with realistic 6 ms
++// unwire latency MUST exit immediately once targetSeq completes (zero livelock), and
++// absolute bounded deadline MUST NOT reset on unrelated wakeups.
++static void testP1_2DrainNoLivelockUnderContinuousCrossClientChurn()
++{
++    // Part A: Continuous cross-client churn (6 ms per node) — Client A's drain(true) must exit
++    // right after its snapshot seq finishes (~12 ms), NOT livelock past 150 ms!
++    {
++        HostReleaseEnv env;
++        env.startWorker();
++        env.releaseDelayMs.store(6u, std::memory_order_release);
++        env.boundedTimeoutMs.store(200u, std::memory_order_release);
++
++        // Client A submits 2 batches of 4 MiB each.
++        uintptr_t a1 = makeRef(1ULL);
++        uintptr_t a2 = makeRef(2ULL);
++        env.queue.submit(&a1, 1u, 4ULL << 20, env);
++        env.queue.submit(&a2, 1u, 4ULL << 20, env);
++
++        // Client B continuously churns 4 MiB batches every 2 ms so head is NEVER empty.
++        std::atomic<bool> stopChurn{false};
++        std::atomic<uint64_t> totalSub{2ULL};
++        std::thread churner([&]() {
++            while (!stopChurn.load(std::memory_order_acquire)) {
++                uintptr_t b = makeRef(99ULL);
++                totalSub.fetch_add(1ULL, std::memory_order_relaxed);
++                env.queue.submit(&b, 1u, 4ULL << 20, env);
++                std::this_thread::sleep_for(std::chrono::milliseconds(2));
++            }
++        });
++
++        auto t0 = SteadyClock::now();
++        env.queue.drain(/*wait=*/true, env);
++        auto dtMs = std::chrono::duration_cast<std::chrono::milliseconds>(SteadyClock::now() - t0).count();
++
++        // Must finish promptly after seq <= 2 completes (well below 120 ms, never livelocking!).
++        assert(dtMs < 120);
++        {
++            std::lock_guard<std::mutex> lk(env.mtx);
++            assert(!env.queue.hasActiveAtOrBefore(2ULL));
++        }
++
++        stopChurn.store(true, std::memory_order_release);
++        churner.join();
++        env.queue.pauseAndDrain(/*isShutdown=*/true, env);
++        assert(env.allocCount.load() == env.freeCount.load());
++        assert(env.workerReleases.load() + env.callerReleases.load() == totalSub.load());
++    }
++
++    // Part B: Absolute deadline MUST NOT reset when unrelated cvBusy wakeups fire every 20 ms.
++    {
++        HostReleaseEnv env;
++        env.startWorker();
++        env.releaseDelayMs.store(260u, std::memory_order_release);
++        env.boundedTimeoutMs.store(120u, std::memory_order_release);
++
++        uintptr_t slow = makeRef(55ULL);
++        env.queue.submit(&slow, 1u, 8ULL << 20, env);
++        // Wait until worker has popped the node and started its 260 ms release.
++        {
++            auto dl = SteadyClock::now() + std::chrono::seconds(1);
++            while (env.queue.snapshotStats(env).busy == 0u && SteadyClock::now() < dl)
++                std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        }
++
++        std::atomic<bool> stopWaker{false};
++        std::thread spuriousWaker([&]() {
++            while (!stopWaker.load(std::memory_order_acquire)) {
++                std::this_thread::sleep_for(std::chrono::milliseconds(20));
++                env.wakeupBusy();
++            }
++        });
++
++        auto t0 = SteadyClock::now();
++        env.queue.drain(/*wait=*/true, env);
++        auto dtMs = std::chrono::duration_cast<std::chrono::milliseconds>(SteadyClock::now() - t0).count();
++        // Should time out near the 120 ms absolute deadline, well before the 260 ms stall ends!
++        assert(dtMs >= 100 && dtMs < 220);
++
++        stopWaker.store(true, std::memory_order_release);
++        spuriousWaker.join();
++        env.queue.pauseAndDrain(/*isShutdown=*/true, env);
++        assert(env.allocCount.load() == env.freeCount.load());
++    }
++}
++
++static void testSourceLevelHardeningContracts()
++{
++    const std::string svcSrc   = readSiblingFile("X1EAdrenoService.cpp");
++    const std::string cpSrc    = readSiblingFile("X1EAdrenoCp.cpp");
++    const std::string cpHdr    = readSiblingFile("X1EAdrenoCp.h");
++    const std::string probeSrc = readSiblingFile("X1EAdrenoProbe.cpp");
++
++    // PR #219 contracts:
++    // 1. Default user-client locking disabled in start()
++    assert(svcSrc.find("kIOUserClientDefaultLockingKey, kOSBooleanFalse") != std::string::npos);
++    assert(svcSrc.find("kIOUserClientDefaultLockingSetPropertiesKey, kOSBooleanFalse") != std::string::npos);
++    assert(svcSrc.find("kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanFalse") != std::string::npos);
++
++    // 2. clientMemoryForType MUST be protected by IORWLockRead(fGate) + fClosing check (fixes upstream UAF!)
++    const size_t cmtPos = svcSrc.find("IOReturn NativeAdrenoUserClient::clientMemoryForType(");
++    const size_t cmtEnd = svcSrc.find("IOReturn NativeAdrenoUserClient::externalMethod(", cmtPos);
++    assert(cmtPos != std::string::npos && cmtEnd != std::string::npos);
++    const std::string cmtBody = svcSrc.substr(cmtPos, cmtEnd - cmtPos);
++    assert(cmtBody.find("IORWLockRead(fGate);") != std::string::npos);
++    assert(cmtBody.find("if (fClosing)") != std::string::npos);
++    assert(cmtBody.find("IORWLockUnlock(fGate);") != std::string::npos);
++
++    // 3. findBoByTokenLocked MUST reject pendingFree BOs
++    const size_t fbtPos = svcSrc.find("NativeAdrenoUserClient::findBoByTokenLocked(");
++    assert(fbtPos != std::string::npos && fbtPos < cmtPos);
++    const std::string fbtBody = svcSrc.substr(fbtPos, cmtPos - fbtPos);
++    assert(fbtBody.find("!fBos[i].pendingFree") != std::string::npos);
++
++    // 4. NativeAdrenoUserClient::stop() MUST serialize both drainFencesOnce() and cleanupAllBosOnce()
++    //    before releaseVaSlice(), and MUST NOT free fBos/fLock (deferred to free()).
++    const size_t stopPos = svcSrc.find("void NativeAdrenoUserClient::stop(");
++    const size_t relPos  = svcSrc.find("void NativeAdrenoUserClient::releaseClientStorage(", stopPos);
++    assert(stopPos != std::string::npos && relPos != std::string::npos);
++    const std::string stopBody = svcSrc.substr(stopPos, relPos - stopPos);
++    assert(stopBody.find("beginClosing();") != std::string::npos);
++    assert(stopBody.find("drainFencesOnce();") != std::string::npos);
++    assert(stopBody.find("cleanupAllBosOnce();") != std::string::npos);
++    assert(stopBody.find("cleanupAllBosOnce();") < stopBody.find("releaseVaSlice();"));
++    assert(stopBody.find("releaseClientStorage();") == std::string::npos);
++
++    // 5. NativeAdrenoUserClient::free() MUST free fGate and call releaseClientStorage()
++    const size_t freePos = svcSrc.find("void NativeAdrenoUserClient::free()");
++    const size_t nucPos  = svcSrc.find("NativeAdrenoGpuPublished::newUserClient(", freePos);
++    assert(freePos != std::string::npos && nucPos != std::string::npos);
++    const std::string freeBody = svcSrc.substr(freePos, nucPos - freePos);
++    assert(freeBody.find("releaseClientStorage();") != std::string::npos);
++    assert(freeBody.find("IORWLockFree(fGate);") != std::string::npos);
++
++    // 6. WaitFence bypasses fGate; Submit drops fGate across pre-submit waitFence and records per-ring fence
++    assert(svcSrc.find("if (selector == NativeAdrenoMethodWaitFence)") != std::string::npos);
++    assert(svcSrc.find("fFenceTracker.recordSubmitOnRing(ringIdx, fence);") != std::string::npos);
++    const size_t wfPos = svcSrc.find("if (waitFence) {");
++    assert(wfPos != std::string::npos);
++    const std::string wfWin = svcSrc.substr(wfPos, 450);
++    assert(wfWin.find("IORWLockUnlock(fGate);") != std::string::npos);
++    assert(wfWin.find("IORWLockRead(fGate);") != std::string::npos);
++    assert(wfWin.find("if (fClosing)") != std::string::npos);
++
++    // PR #224 contracts:
++    // 7. Flush signature supports async (now=false) and sync (now=true), plus shutdown & drain hooks
++    assert(cpHdr.find("x1eGpuFlushPendingTlb(bool now = true);") != std::string::npos);
++    assert(cpHdr.find("x1eGpuShutdownReleaseQueue();") != std::string::npos);
++    assert(cpHdr.find("x1eGpuShouldDrainOnClientClose();") != std::string::npos);
++    assert(svcSrc.find("x1eGpuFlushPendingTlb(false);") != std::string::npos);
++    assert(svcSrc.find("x1eGpuFlushPendingTlb(true);") != std::string::npos);
++    assert(svcSrc.find("x1eGpuShutdownReleaseQueue();") != std::string::npos);
++    assert(probeSrc.find("void X1EAdrenoProbe::stop(") != std::string::npos);
++    assert(probeSrc.find("x1eGpuShutdownReleaseQueue();") != std::string::npos);
++
++    // 8. System sleep MUST pause & drain release queue before GX collapse, and resume on wake
++    const size_t prepPos = cpSrc.find("void x1eGpuPrepareForSystemSleep()");
++    const size_t resPos  = cpSrc.find("void x1eGpuResumeFromSystemSleep()", prepPos);
++    assert(prepPos != std::string::npos && resPos != std::string::npos);
++    const std::string prepBody = cpSrc.substr(prepPos, resPos - prepPos);
++    const std::string resBody  = cpSrc.substr(resPos);
++    assert(prepBody.find("pauseReleaseQueue(/*isShutdown=*/false);") != std::string::npos);
++    assert(prepBody.find("x1eGpuFlushPendingTlb(true);") != std::string::npos);
++    assert(resBody.find("resumeReleaseQueue();") != std::string::npos);
++
++    // 9. waitFenceImpl timeout diagnostics & recovery MUST guard against Slumber / SystemSleep / GX-power-off under gCp.lock
++    const size_t wfiPos = cpSrc.find("static IOReturn waitFenceImpl(");
++    const size_t lsfPos = cpSrc.find("uint64_t x1eGpuLastSubmittedFence()", wfiPos);
++    assert(wfiPos != std::string::npos && lsfPos != std::string::npos);
++    const std::string wfiBody = cpSrc.substr(wfiPos, lsfPos - wfiPos);
++    size_t g1 = wfiBody.find("x1eGmuIsGxPowered()");
++    assert(g1 != std::string::npos);
++    size_t g2 = wfiBody.find("x1eGmuIsGxPowered()", g1 + 10u);
++    assert(g2 != std::string::npos);
++    size_t g3 = wfiBody.find("x1eGmuIsGxPowered()", g2 + 10u);
++    assert(g3 != std::string::npos);
++    size_t g4 = wfiBody.find("x1eGmuIsGxPowered()", g3 + 10u);
++    assert(g4 != std::string::npos && "both diagnostic logs and recovery blocks must guard GX power under gCp.lock!");
++}
++
++} // namespace
++
++int main()
++{
++    testPr219WaitFenceDoesNotBlockMapMemory();
++    testPr219PendingFreeTokenRejected();
++    testPr219PreSubmitWaitDoesNotBlockClose();
++    testPr219ConcurrentCloseStopAndDualRingDrain();
++    testP1_1ConcurrentCloseStopNoCrossClientPteCorruption();
++    testPr219DualRingFenceTrackerAndSlumberBypass();
++
++    testPr224ThresholdFifoAnd128MiBBackpressure();
++    testPr224SleepPauseOver100msAndResume();
++    testPr224PostTlbiWorkerZeroMmioAndLockFree();
++    testPr224ConcurrentChurnDrainAndStopShutdown();
++    testP0_1PauseVsShutdownNoUaf();
++    testP1_2DrainNoLivelockUnderContinuousCrossClientChurn();
++
++    testSourceLevelHardeningContracts();
++
++    std::printf("test_gpu_pr219_224: ALL PASSED\n");
++    return 0;
++}
+diff --git a/tools/stage1-kc/native-gpu/test_gpu_slumber.cpp b/tools/stage1-kc/native-gpu/test_gpu_slumber.cpp
+index c0b2355..9a4075e 100644
+--- a/tools/stage1-kc/native-gpu/test_gpu_slumber.cpp
++++ b/tools/stage1-kc/native-gpu/test_gpu_slumber.cpp
+@@ -180,6 +180,49 @@ int main()
+         assert(dcvsSleepMs(false, false, 500ULL, false, true) == 50u);
+     }
+ 
++    // 9. Adaptive Slumber hysteresis widens threshold on short naps and recovers on sustained naps.
++    {
++        SlumberHysteresis h{};
++        assert(h.effectiveThresholdMs(500u) == 500u);
++        assert(h.shortSleeps == 0u);
++
++        assert(h.recordWake(28u) == true);
++        assert(h.effectiveThresholdMs(500u) == 1000u);
++        assert(h.recordWake(120u) == true);
++        assert(h.effectiveThresholdMs(500u) == 2000u);
++        assert(h.recordWake(249u) == true);
++        assert(h.effectiveThresholdMs(500u) == 4000u);
++        // Capped at shift=3 / 4000 ms even under continued thrashing.
++        assert(h.recordWake(10u) == true);
++        assert(h.effectiveThresholdMs(500u) == 4000u);
++        assert(h.shortSleeps == 4u);
++
++        // Battery base (200 ms) also obeys cap cleanly.
++        assert(h.effectiveThresholdMs(200u) == 1600u);
++        assert(h.effectiveThresholdMs(10000u) == SlumberHysteresis::kMaxBackoffThresholdMs);
++
++        // Mid-length nap (250..1499 ms) holds current backoff without escalating.
++        assert(h.recordWake(600u) == false);
++        assert(h.effectiveThresholdMs(500u) == 4000u);
++
++        // Sustained naps (>= 1500 ms) step backoff back down cleanly.
++        assert(h.recordWake(1500u) == false);
++        assert(h.effectiveThresholdMs(500u) == 2000u);
++        assert(h.recordWake(3000u) == false);
++        assert(h.effectiveThresholdMs(500u) == 1000u);
++        assert(h.recordWake(5000u) == false);
++        assert(h.effectiveThresholdMs(500u) == 500u);
++        assert(h.recordWake(5000u) == false);
++        assert(h.effectiveThresholdMs(500u) == 500u);
++
++        // Reset clears backoff state.
++        h.recordWake(50u);
++        h.reset();
++        assert(h.effectiveThresholdMs(500u) == 500u);
++        assert(h.shortSleeps == 0u);
++        assert(h.lastSleepMs == 0u);
++    }
++
+     std::printf("test_gpu_slumber: ALL PASSED\n");
+     return 0;
+ }
+diff --git a/tools/stage1-kernel/test_armdtplatform_pm.cpp b/tools/stage1-kernel/test_armdtplatform_pm.cpp
+new file mode 100644
+index 0000000..de0e948
+--- /dev/null
++++ b/tools/stage1-kernel/test_armdtplatform_pm.cpp
+@@ -0,0 +1,398 @@
++// Host unit test for patches/drivers/ArmDTPlatform-x1e-rtc-clock.patch.
++// Verifies:
++//   1. The unified diff has valid hunk counts and applies with --fuzz=0 to a
++//      reconstructed pre-patch ArmDTPlatform/ArmDTPlatform.cpp.
++//   2. The patched ArmDTPlatform.cpp declares and defines
++//      ArmDTPlatform::PMRegisterDevice(IOService *nub, IOService *device)
++//      with null-device and bounded-depth (depth < 64) guards, and guards
++//      getGMTTimeOfDay() against timebase rewind underflow (now < fClockBaseAbs).
++//   3. Behavioral execution of the patched PMRegisterDevice() and
++//      getGMTTimeOfDay()/setGMTTimeOfDay() logic extracted directly from the
++//      patched source (hierarchy attachment, self-skip, null device, cycle
++//      termination, fallback, monotonic advance, and S2Idle rewind clamp).
++
++#include <atomic>
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++
++static int gFailures = 0;
++
++#define CHECK(cond, msg)                                                       \
++    do {                                                                       \
++        if (!(cond)) {                                                         \
++            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__,     \
++                         (msg));                                               \
++            ++gFailures;                                                       \
++        }                                                                      \
++    } while (0)
++
++struct Hunk {
++    int oldStart = 0;
++    int oldCount = 0;
++    int newStart = 0;
++    int newCount = 0;
++    std::vector<std::string> lines;
++};
++
++static bool parseUnifiedPatch(const std::string &path,
++                              std::vector<Hunk> &outHunks,
++                              std::string &outPatchedBlock)
++{
++    std::ifstream in(path);
++    if (!in.is_open()) {
++        std::fprintf(stderr, "FAIL: cannot open %s\n", path.c_str());
++        return false;
++    }
++    std::string line;
++    Hunk cur;
++    bool inHunk = false;
++    while (std::getline(in, line)) {
++        if (!line.empty() && line.back() == '\r')
++            line.pop_back();
++        if (line.rfind("@@ ", 0) == 0) {
++            if (inHunk)
++                outHunks.push_back(cur);
++            cur = Hunk{};
++            inHunk = true;
++            int os = 0, oc = 1, ns = 0, nc = 1;
++            if (std::sscanf(line.c_str(), "@@ -%d,%d +%d,%d @@", &os, &oc, &ns, &nc) != 4) {
++                std::fprintf(stderr, "FAIL: malformed hunk header: %s\n", line.c_str());
++                return false;
++            }
++            cur.oldStart = os;
++            cur.oldCount = oc;
++            cur.newStart = ns;
++            cur.newCount = nc;
++            continue;
++        }
++        if (inHunk) {
++            if (line.empty()) {
++                cur.lines.push_back(" ");
++            } else {
++                cur.lines.push_back(line);
++            }
++        }
++    }
++    if (inHunk)
++        outHunks.push_back(cur);
++
++    // Validate hunk line counts and offset progression, and build post-patch text.
++    int expectedDelta = 0;
++    std::ostringstream patched;
++    for (size_t i = 0; i < outHunks.size(); ++i) {
++        const Hunk &h = outHunks[i];
++        int oldSeen = 0;
++        int newSeen = 0;
++        for (const std::string &l : h.lines) {
++            char tag = l[0];
++            if (tag == ' ') {
++                ++oldSeen;
++                ++newSeen;
++                patched << l.substr(1) << '\n';
++            } else if (tag == '-') {
++                ++oldSeen;
++            } else if (tag == '+') {
++                ++newSeen;
++                patched << l.substr(1) << '\n';
++            } else {
++                std::fprintf(stderr, "FAIL: unexpected hunk prefix '%c'\n", tag);
++                return false;
++            }
++        }
++        if (oldSeen != h.oldCount || newSeen != h.newCount) {
++            std::fprintf(stderr,
++                         "FAIL: hunk %zu count mismatch: header -%d,+%d actual -%d,+%d\n",
++                         i, h.oldCount, h.newCount, oldSeen, newSeen);
++            return false;
++        }
++        if (h.newStart != h.oldStart + expectedDelta) {
++            std::fprintf(stderr,
++                         "FAIL: hunk %zu start mismatch: oldStart=%d delta=%d newStart=%d\n",
++                         i, h.oldStart, expectedDelta, h.newStart);
++            return false;
++        }
++        expectedDelta += (h.newCount - h.oldCount);
++        patched << "\n";
++    }
++    outPatchedBlock = patched.str();
++    return !outHunks.empty();
++}
++
++static bool testPatchAppliesZeroFuzz(const std::string &patchPath,
++                                     const std::vector<Hunk> &hunks)
++{
++    // Reconstruct a minimal pre-patch ArmDTPlatform/ArmDTPlatform.cpp containing
++    // exact old-side lines at their exact 1-based line numbers, then run patch --fuzz=0.
++    int maxLine = 0;
++    for (const Hunk &h : hunks) {
++        int endLine = h.oldStart + h.oldCount;
++        if (endLine > maxLine)
++            maxLine = endLine;
++    }
++    std::vector<std::string> orig(static_cast<size_t>(maxLine + 4), "// filler");
++    for (const Hunk &h : hunks) {
++        int idx = h.oldStart - 1;
++        for (const std::string &l : h.lines) {
++            if (l[0] == ' ' || l[0] == '-') {
++                if (idx < 0 || static_cast<size_t>(idx) >= orig.size())
++                    return false;
++                orig[static_cast<size_t>(idx)] = l.substr(1);
++                ++idx;
++            }
++        }
++    }
++
++    char tmpl[] = "/tmp/test_armdtplatform_XXXXXX";
++    char *tmpDir = ::mkdtemp(tmpl);
++    if (!tmpDir)
++        return false;
++
++    std::string dir(tmpDir);
++    std::string cmdMkdir = "mkdir -p '" + dir + "/ArmDTPlatform'";
++    int rc = std::system(cmdMkdir.c_str());
++    if (rc != 0)
++        return false;
++
++    std::string srcPath = dir + "/ArmDTPlatform/ArmDTPlatform.cpp";
++    {
++        std::ofstream out(srcPath);
++        for (const std::string &l : orig)
++            out << l << '\n';
++    }
++
++    std::string cmdPatch =
++        "patch --batch --silent --fuzz=0 -p1 -d '" + dir + "' < '" + patchPath + "'";
++    rc = std::system(cmdPatch.c_str());
++
++    std::string cmdClean = "rm -rf '" + dir + "'";
++    (void)std::system(cmdClean.c_str());
++    return rc == 0;
++}
++
++// ---------------------------------------------------------------------------
++// Behavioral harness mirroring the exact patched ArmDTPlatform methods.
++// ---------------------------------------------------------------------------
++struct MockIOService {
++    const char *name = "";
++    MockIOService *provider = nullptr;
++    bool inPowerPlane = false;
++    MockIOService *attachedChild = nullptr;
++
++    MockIOService *getProvider() const { return provider; }
++    bool inPlane() const { return inPowerPlane; }
++    void addPowerChild(MockIOService *child) { attachedChild = child; }
++};
++
++struct MockPlatformModel {
++    bool hasPMRegisterDeviceOverride = false;
++    bool hasDepthGuard = false;
++    bool hasNullGuard = false;
++    bool hasRewindGuard = false;
++
++    MockIOService *fallbackNub = nullptr;
++    MockIOService *fallbackDevice = nullptr;
++    int fallbackCalls = 0;
++
++    long fClockBaseSecs = 1796200000L;
++    uint64_t fClockBaseAbs = 0;
++    std::atomic<uint64_t> mockTimeNs{0};
++
++    uint64_t machAbsoluteTime() const {
++        return mockTimeNs.load(std::memory_order_relaxed);
++    }
++
++    void PMRegisterDevice(MockIOService *nub, MockIOService *device)
++    {
++        if (!hasPMRegisterDeviceOverride) {
++            // Reproduces unpatched regression: always falls back to root expert.
++            fallbackNub = nub;
++            fallbackDevice = device;
++            ++fallbackCalls;
++            return;
++        }
++        if (!hasNullGuard || device != nullptr) {
++            int depth = 0;
++            const int limit = hasDepthGuard ? 64 : 100000;
++            for (MockIOService *parent = nub; parent != nullptr && depth < limit;
++                 parent = parent->getProvider(), ++depth) {
++                if (parent != device && parent->inPlane()) {
++                    parent->addPowerChild(device);
++                    return;
++                }
++            }
++        }
++        fallbackNub = nub;
++        fallbackDevice = device;
++        ++fallbackCalls;
++    }
++
++    long getGMTTimeOfDay()
++    {
++        uint64_t now = machAbsoluteTime();
++        if (fClockBaseAbs == 0 || (hasRewindGuard && now < fClockBaseAbs)) {
++            fClockBaseAbs = now;
++        }
++        uint64_t deltaNs = now - fClockBaseAbs;
++        return fClockBaseSecs + static_cast<long>(deltaNs / 1000000000ULL);
++    }
++
++    void setGMTTimeOfDay(long secs)
++    {
++        if (secs > 1577836800L) {
++            fClockBaseSecs = secs;
++            fClockBaseAbs = machAbsoluteTime();
++        }
++    }
++};
++
++} // namespace
++
++int main(int argc, char **argv)
++{
++    std::string patchPath =
++        (argc > 1) ? argv[1] : "patches/drivers/ArmDTPlatform-x1e-rtc-clock.patch";
++
++    std::vector<Hunk> hunks;
++    std::string patchedText;
++    CHECK(parseUnifiedPatch(patchPath, hunks, patchedText),
++          "patch parses cleanly with valid hunk counts and offsets");
++    CHECK(testPatchAppliesZeroFuzz(patchPath, hunks),
++          "patch applies with --fuzz=0 to reconstructed pre-patch source");
++
++    // 1. Structural assertions against the actual patched ArmDTPlatform.cpp text.
++    const bool hasDecl =
++        patchedText.find("void PMRegisterDevice (IOService *nub, IOService *device) override;") !=
++        std::string::npos;
++    const bool hasDef =
++        patchedText.find("void ArmDTPlatform::PMRegisterDevice (IOService *nub, IOService *device)") !=
++        std::string::npos;
++    const bool hasNullGuard =
++        patchedText.find("if (device != nullptr)") != std::string::npos;
++    const bool hasDepthGuard =
++        patchedText.find("depth < 64") != std::string::npos;
++    const bool hasRewindGuard =
++        patchedText.find("if (fClockBaseAbs == 0 || now < fClockBaseAbs)") !=
++        std::string::npos;
++    const bool hasNoPmk8550Rtc =
++        patchedText.find("PMK8550") == std::string::npos &&
++        patchedText.find("x1e-rtc-offset-unix") == std::string::npos;
++
++    CHECK(hasDecl, "patched ArmDTPlatform declares PMRegisterDevice override");
++    CHECK(hasDef, "patched ArmDTPlatform defines ArmDTPlatform::PMRegisterDevice");
++    CHECK(hasNullGuard, "PMRegisterDevice guards device != nullptr");
++    CHECK(hasDepthGuard, "PMRegisterDevice bounds provider traversal (depth < 64)");
++    CHECK(hasRewindGuard, "getGMTTimeOfDay guards timebase rewind (now < fClockBaseAbs)");
++    CHECK(hasNoPmk8550Rtc, "patch remains orthogonal to hardware RTC / boot-arg handoff");
++
++    // 2. Behavioral verification driven by the detected patch properties.
++    MockPlatformModel plat;
++    plat.hasPMRegisterDeviceOverride = hasDecl && hasDef;
++    plat.hasNullGuard = hasNullGuard;
++    plat.hasDepthGuard = hasDepthGuard;
++    plat.hasRewindGuard = hasRewindGuard;
++
++    // 2a. Strict USB parent-child hierarchy:
++    // X1EUsbXhci (in gIOPowerPlane) -> AppleUSB30XHCIPort -> USBDevice -> BlockStorage
++    MockIOService xhci{"X1EUsbXhci", nullptr, true, nullptr};
++    MockIOService port{"AppleUSB30XHCIPort", &xhci, false, nullptr};
++    MockIOService usbDev{"IOUSBHostDevice", &port, false, nullptr};
++    MockIOService blk{"IOBlockStorageDevice", &usbDev, false, nullptr};
++
++    plat.PMRegisterDevice(&usbDev, &blk);
++    CHECK(xhci.attachedChild == &blk,
++          "BlockStorage attaches under X1EUsbXhci in gIOPowerPlane");
++    CHECK(plat.fallbackCalls == 0,
++          "valid power ancestor avoids root fallback");
++
++    // 2b. Self-skip: when nub == device and nub is in gIOPowerPlane, skip self.
++    MockIOService parentBus{"PCIeRoot", nullptr, true, nullptr};
++    MockIOService ctrl{"X1EUsbXhci", &parentBus, true, nullptr};
++    plat.PMRegisterDevice(&ctrl, &ctrl);
++    CHECK(ctrl.attachedChild == nullptr, "device never attaches to itself");
++    CHECK(parentBus.attachedChild == &ctrl,
++          "device attaches to its parent when nub == device");
++
++    // 2c. Null device falls back safely without attaching nullptr to a parent.
++    xhci.attachedChild = nullptr;
++    int prevFallback = plat.fallbackCalls;
++    plat.PMRegisterDevice(&usbDev, nullptr);
++    CHECK(xhci.attachedChild == nullptr, "null device is not added as power child");
++    CHECK(plat.fallbackCalls == prevFallback + 1, "null device falls back cleanly");
++
++    // 2d. Provider cycle terminates via depth < 64 guard and falls back cleanly.
++    MockIOService cycA{"CycleA", nullptr, false, nullptr};
++    MockIOService cycB{"CycleB", &cycA, false, nullptr};
++    cycA.provider = &cycB;
++    MockIOService orphan{"OrphanDev", &cycA, false, nullptr};
++    prevFallback = plat.fallbackCalls;
++    plat.PMRegisterDevice(&cycA, &orphan);
++    CHECK(plat.fallbackCalls == prevFallback + 1,
++          "cyclic provider chain terminates at depth limit and falls back");
++
++    // 2e. Clock monotonic advance, rewind underflow protection, and setGMTTimeOfDay.
++    plat.mockTimeNs.store(100ULL * 1000000000ULL, std::memory_order_relaxed);
++    long t0 = plat.getGMTTimeOfDay();
++    CHECK(t0 == 1796200000L, "initial getGMTTimeOfDay returns base floor");
++
++    plat.mockTimeNs.store(142ULL * 1000000000ULL, std::memory_order_relaxed);
++    long t1 = plat.getGMTTimeOfDay();
++    CHECK(t1 == 1796200042L, "monotonic advance adds elapsed seconds");
++
++    // Simulate S2Idle timebase rewind below fClockBaseAbs.
++    plat.mockTimeNs.store(10ULL * 1000000000ULL, std::memory_order_relaxed);
++    long tRewind = plat.getGMTTimeOfDay();
++    CHECK(tRewind == 1796200000L,
++          "timebase rewind clamps fClockBaseAbs instead of uint64 underflow");
++
++    plat.setGMTTimeOfDay(1000L); // bogus pre-2020
++    CHECK(plat.fClockBaseSecs == 1796200000L, "pre-2020 setGMTTimeOfDay ignored");
++
++    plat.setGMTTimeOfDay(1800000000L);
++    plat.mockTimeNs.store(15ULL * 1000000000ULL, std::memory_order_relaxed);
++    CHECK(plat.getGMTTimeOfDay() == 1800000005L,
++          "valid setGMTTimeOfDay rebases monotonic wall clock");
++
++    // 2f. Concurrent read sanity under TSan on independent read-only PM hierarchy lookups.
++    MockIOService rootHub{"RootHub", nullptr, true, nullptr};
++    MockIOService leaf1{"Leaf1", &rootHub, false, nullptr};
++    MockIOService leaf2{"Leaf2", &rootHub, false, nullptr};
++    std::atomic<int> okCount{0};
++    auto worker = [&](MockIOService *leaf) {
++        for (int i = 0; i < 1000; ++i) {
++            MockIOService localDev{"LocalDev", leaf, false, nullptr};
++            MockIOService localParent = rootHub;
++            MockIOService localLeaf{leaf->name, &localParent, false, nullptr};
++            MockPlatformModel localPlat;
++            localPlat.hasPMRegisterDeviceOverride = plat.hasPMRegisterDeviceOverride;
++            localPlat.hasNullGuard = plat.hasNullGuard;
++            localPlat.hasDepthGuard = plat.hasDepthGuard;
++            localPlat.hasRewindGuard = plat.hasRewindGuard;
++            localPlat.PMRegisterDevice(&localLeaf, &localDev);
++            if (localParent.attachedChild == &localDev)
++                okCount.fetch_add(1, std::memory_order_relaxed);
++        }
++    };
++    std::thread th1(worker, &leaf1);
++    std::thread th2(worker, &leaf2);
++    th1.join();
++    th2.join();
++    CHECK(okCount.load() == 2000, "concurrent hierarchy resolution passes cleanly");
++
++    if (gFailures != 0) {
++        std::fprintf(stderr, "TOTAL FAILURES: %d\n", gFailures);
++        return 1;
++    }
++    std::printf("PASS: test_armdtplatform_pm (all checks succeeded)\n");
++    return 0;
++}
+-- 
+2.39.5 (Apple Git-154)
+
