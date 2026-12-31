@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/Deep%20Sleep-~1.37W%20(APSS%2099.89%25)-blueviolet.svg" alt="Deep Sleep">
 </p>
 
-本仓库为 **联想 Yoga Slim 7x Gen 9（型号 `83ED` / 高通骁龙 X Elite `X1E-78-100` / 32 GB LPDDR5X / 三星 3K 90Hz OLED）** 整理并经实机全链路验收的 **macOS 27.3（Build `26C60`，Darwin `27.3.0 ARM64`）UniXNU EFI 引导配置与系统侧配套增强工程**（基于 **`unified-20261230`（`076a042`）+ Wave 5B + 深度睡眠 R4.1 + USB 10 Gbps / USB4 + `onepluspad-2pro-macos` 稳定性与调频优化** 实机成果）。
+本仓库为 **联想 Yoga Slim 7x Gen 9（型号 `83ED` / 高通骁龙 X Elite `X1E-78-100` / 32 GB LPDDR5X / 三星 3K 90Hz OLED）** 整理并经实机全链路验收的 **macOS 27.3（Build `26C60`，Darwin `27.3.0 ARM64`）UniXNU EFI 引导配置与系统侧配套增强工程**（基于 **`unified-20261226`（`c3d37d3`）+ Wave 5B + 深度睡眠 R4.1 + USB 10 Gbps / USB4 + `onepluspad-2pro-macos` 优化 + VPU33 默认动态 OPP/零拷贝 + EC 板温调优 + `X1EControlBar` 后台零唤醒优化** 实机成果）。
 
 > [!IMPORTANT]
 > **开源使用前必读（架构边界、三码脱敏与合规声明）**：
@@ -64,8 +64,8 @@
 | **键盘 / 触控板 / 触摸屏** | ✅ | 原生多指手势与 10 点触屏绑定内屏（基于 SnapI2CHID） |
 | **NVMe SSD 与 APFS** | ✅ | 内置 SSD 原生读写，带 LBA 白名单写保护，睡眠期进入 `PS4 (3mW) + ASPM L1SS` |
 | **USB 3.2 Gen 2 (10 Gbps) / 外接 4K120 / USB4** | ✅ | 三口正反盲插 **10 Gbps** USB 3.2 Gen 2（已修复 `route-ir0` U3 死锁与 DWC3 `GRXTHRCFG` 限速，实测裸盘读 `887.8 MB/s` / exFAT 写 `491.3 MB/s`）；三口 USB-C DP 外屏最高 `3840×2400 @ 120Hz`（0 欠载）；`X1E_USB4=1` 启用 `com.x1e.driver.Usb4 1.0.0`（`40 Gb/s` 雷电 3/4） |
-| **4K 视频硬解硬编（VPU33）** | ✅ | H.264 / HEVC 硬编硬解，VP9 / AV1 硬解，支持动态 OPP 与 8-bit 零拷贝 SMMU |
-| **电池 / EC 温控 / 限充** | ✅ | 完整电量/循环/健康度与原始 `mWh` 标尺（`debug.x1e_batt_raw`），配合 [`X1EControlBar`](https://github.com/iicto/Lenovo-Yoga-Slim-7x-X1EControlBar) 实现 PMIC 限充与 EC63 静音温控 |
+| **4K 视频硬解硬编（VPU33）** | ✅ | H.264 / HEVC 硬编硬解，VP9 / AV1 硬解；**`c3d37d3` 已在内核默认开启 `192/366/481 MHz` 动态 OPP 与 8-bit 零拷贝 SMMU**（规避 `boot-args` `1000B` 上限，实测空闲/轻载 `mvs0` 回落至 `192 MHz`，保留 `=0` 应急关闭开关） |
+| **电池 / EC 温控 / 限充** | ✅ | 完整电量/循环/健康度与原始 `mWh` 标尺（`debug.x1e_batt_raw`）；**`2041d9b` 放宽 IT8987 EC 板温门槛至 `54/58` 与 `62/66°C`**；配套 [`X1EControlBar`](https://github.com/iicto/Lenovo-Yoga-Slim-7x-X1EControlBar) `v2.0.0` 优化版实测静默唤醒 `IDLEW` 直降 **96%+**（`379/3s → 10/5s`，`CSW ~31/s`） |
 | **OV02C10 前置摄像头** | ✅ | 配合 `X1E Camera Extension` 在 Photo Booth / FaceTime 正常取流，遵守物理隐私开关 |
 | **Hexagon NPU（CDSP）** | 🔧 | 实况文本 `630 ms`、超分提速 `2.4x`、人脸追踪 `21.6 ms`；可选 `NM_V2_NPU_OFFLOAD=1` 协同提速 Metal |
 | **iPhone 镜像 / 随航 / App Store iOS 应用** | ⏳ | 尚未打通（iOS 应用受 FairPlay `-42004` 限制，详见上游 [#19](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/19)） |

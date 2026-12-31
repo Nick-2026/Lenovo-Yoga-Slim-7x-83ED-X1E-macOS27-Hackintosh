@@ -13,9 +13,9 @@
 
 ## 本机复现 `unified-20261230` `26C60` Payloads 完整步骤（Ubuntu ARM64）
 
-1. **拉取最新统一源码分支（含 Wave 5B、深度睡眠 R4.1、USB 10 Gbps / USB4、PR `#151/#219/#224` 及 `onepluspad` 稳定性与调频优化）**：
+1. **拉取最新统一源码分支（含 Wave 5B、深度睡眠 R4.1、USB 10 Gbps / USB4、PR `#151/#219/#224`、`onepluspad` 优化、`2041d9b` EC 板温调优及 `c3d37d3` VPU33 默认动态 OPP/零拷贝）**：
    ```bash
-   git clone -b unified-20261230 https://github.com/iicto/Snapdragon-Hackintosh.git
+   git clone -b unified-20261226 https://github.com/iicto/Snapdragon-Hackintosh.git
    cd Snapdragon-Hackintosh
    ```
 2. **生成你自己的唯一三码与本机磁盘布局**（切勿复用他人 `config/machine.env`）：
