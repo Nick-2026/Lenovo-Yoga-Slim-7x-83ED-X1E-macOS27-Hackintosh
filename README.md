@@ -64,7 +64,7 @@
 | **键盘 / 触控板 / 触摸屏** | ✅ | 原生多指手势与 10 点触屏绑定内屏（基于 SnapI2CHID） |
 | **NVMe SSD 与 APFS** | ✅ | 内置 SSD 原生读写，带 LBA 白名单写保护，睡眠期进入 `PS4 (3mW) + ASPM L1SS` |
 | **USB 3.2 Gen 2 (10 Gbps) / 外接 4K120 / USB4** | ✅ | 三口正反盲插 **10 Gbps** USB 3.2 Gen 2（已修复 `route-ir0` U3 死锁与 DWC3 `GRXTHRCFG` 限速，实测裸盘读 `887.8 MB/s` / exFAT 写 `491.3 MB/s`）；三口 USB-C DP 外屏最高 `3840×2400 @ 120Hz`（0 欠载）；`X1E_USB4=1` 启用 `com.x1e.driver.Usb4 1.0.0`（`40 Gb/s` 雷电 3/4） |
-| **4K 视频硬解硬编（VPU33）** | ✅ | H.264 / HEVC 硬编硬解，VP9 / AV1 硬解；**`c3d37d3` 已在内核默认开启 `192/366/481 MHz` 动态 OPP 与 8-bit 零拷贝 SMMU**（规避 `boot-args` `1000B` 上限，实测空闲/轻载 `mvs0` 回落至 `192 MHz`，保留 `=0` 应急关闭开关） |
+| **4K 视频硬解硬编（VPU33）** | ✅ | H.264 / HEVC 硬编硬解，VP9 / AV1 硬解；**`c3d37d3` 内核默认开启 `192/366/481 MHz` 动态 OPP 与 8-bit 零拷贝**（规避 `boot-args` `1000B` 上限）；**更新 `x1e-vt-encoderd` 后实测 Chrome `hvc1` 真硬解命中、`mvs0=192MHz`、`err=0 drop=0`**，软解 `VTDecoderXPCService` CPU 由 `109.9%` 降至 `0.0%` |
 | **电池 / EC 温控 / 限充** | ✅ | 完整电量/循环/健康度与原始 `mWh` 标尺（`debug.x1e_batt_raw`）；**`2041d9b` 放宽 IT8987 EC 板温门槛至 `54/58` 与 `62/66°C`**；配套 [`X1EControlBar`](https://github.com/iicto/Lenovo-Yoga-Slim-7x-X1EControlBar) `v2.0.0` 优化版实测静默唤醒 `IDLEW` 直降 **96%+**（`379/3s → 10/5s`，`CSW ~31/s`） |
 | **OV02C10 前置摄像头** | ✅ | 配合 `X1E Camera Extension` 在 Photo Booth / FaceTime 正常取流，遵守物理隐私开关 |
 | **Hexagon NPU（CDSP）** | 🔧 | 实况文本 `630 ms`、超分提速 `2.4x`、人脸追踪 `21.6 ms`；可选 `NM_V2_NPU_OFFLOAD=1` 协同提速 Metal |
