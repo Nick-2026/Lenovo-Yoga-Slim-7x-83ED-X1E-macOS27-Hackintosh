@@ -186,7 +186,7 @@
 | **`X1EVpu33Decoder.h`（`ad100bc`）** | 新增 `decAnswerLost()` 损坏丢帧计数与在途 token 归因 | `test_vpu33_limits` / `test_vpu_opp_policy` / `test_vpu_zerocopy` 全 PASS |
 | **`X1EVpu33Engine.h`（`67f1a61`）** | 回收 `DecSlot[0]` 末端至 `0x80000000u` 的 `32 MiB` 空隙（`448 → 480 MiB`） | `test_vpu_zerocopy` PASS（保留 `544 MiB` 零拷贝窗口不变） |
 | **`X1EVpu33Decoder.h`（`0fc31b6`）** | **`>1080p` 解码会话优先路由至 `DecSlot[1]`（`864 MiB`）** | **`DEC opened slot=1 sid=0x100 HEVC 3840x2160 10bit` → `PSC ready N=8 raw=10×25067520` → `ebd=1 fbd=11` 完美出帧零 OOM** |
-| **`cdsp-npu`（`f1e5704`）** | 适配 `8c9e6b8`（`0003`）：`uint1/2/3/6` 权重量化表、`GELU_SIGMOID`、`exp4` + `softmax` 缓存、4096 图上限与向量加载 | 配对部署新版 `libx1e_npu_skel.so` + `x1e-aned`：`npud online hmx=1 1401MHz`，`calls=22 err=0 p50=3.5ms`，`compile_ok=6 eval_ok=5 err=0 hostCopyBytes=0` |
+| **`cdsp-npu`（`f1e5704` / 上游 [PR #243](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/243)）** | 适配 `8c9e6b8`（`0003`）：`uint1/2/3/6` 权重量化表、`GELU_SIGMOID`、`exp4` + `softmax` 缓存、4096 图上限与向量加载 | 配对部署新版 `libx1e_npu_skel.so` + `x1e-aned`：`npud online hmx=1 1401MHz`，`calls=22 err=0 p50=3.5ms`，`compile_ok=6 eval_ok=5 err=0 hostCopyBytes=0` |
 
 > 边界说明：实机复核时发现开机第 `33.8s` 会同时并发打开 2 路 `4K 10-bit HEVC`；第 1 路走 `slot=1` 正常出帧，第 2 路回退 `slot=0`（`480 MiB`）时会安全触发 `rc=-12` 退出且 `0` 崩溃。日常单路 `4K 10-bit` 硬解已 100% 稳定。
 
@@ -316,6 +316,7 @@ sudo PAYLOAD_DIR=/path/to/Snapdragon-Hackintosh/build/xnu-x1e/26C60/efi bash too
 | **PR `#133` / `#151` / `#219` / `#224`（USB4、范围 TLB、GPU 无锁建纹理与大显存后台释放）** | [`sqlsec/Snapdragon-Hackintosh/pulls`](https://github.com/sqlsec/Snapdragon-Hackintosh/pulls) | 启用 `com.x1e.driver.Usb4 1.0.0`、`0087` 范围 TLB 批量刷新（`madvise` 快 3.4×）、`WaitFence` 去锁建纹理（快 5.4×）与 `>1 MiB` 后台释放 |
 | **`b8dd03f` / `c457af4` / `3b47a26` / PR `#1086` / `#1131`** | [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) | 移植适配至 X1E：显示防双光标残留、GPU DCVS `BusyAlone=45%` + 视频夹杂 UI 滞回防飙频、蓝牙 `0x2005` 控制器真实确认与 Wi-Fi 每线程独立扫描游标（`WifiScanReader.h`） |
 | **`27.3-0.9.9` 精选 4 补丁与 VPU 丢帧修复** | [`teyuu5757/Surface-X2-Hackintosh`](https://github.com/teyuu5757/Surface-X2-Hackintosh)（`c867ddc`） | 精选移植：`0079` 禁批量 `set/way`、`0080` `EndpointSecurity` 服务端口派生、`0081` 无 SME BNNS 簇数、`0082` 控制台 1/4 滚屏与 `decAnswerLost()` |
+| **照片文本搜索 NPU 支持与 HVX 向量化（上游回馈 PR #243）** | [`sqlsec/Snapdragon-Hackintosh#243`](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/243)（源自 [`Surface-X2@8c9e6b8`](https://github.com/teyuu5757/Surface-X2-Hackintosh/commit/8c9e6b8)） | `uint1/2/3/6` 量化表、`GELU_SIGMOID`、`exp4` + `softmax` 缓存、4096 图上限与向量加载，已基于上游 `main` 提交 PR |
 | **NativeMetal V2 & Mesa `ir3`（Wave 3A–5A）** | [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal)（`80620fe`、`42dc219`、`f110aaa`、`b70652b`、`2c77683`、`5a3b1bf`、`98df874`、`6001811`）+ [`Mesa`](https://gitlab.freedesktop.org/mesa/mesa) `85fda3b` | 无锁 Rust 后端、Volatile BO 回收、WG256 计算着色器重编、RenderBox `_RB4` 双向写回、D32S8 S8 平面视图重靶向与 `ir3` 稀疏 liveness 调度 |
 
 ### 6.3 实机配套开源 APP 与系统扩展出处
