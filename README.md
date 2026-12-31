@@ -80,11 +80,11 @@
 
 | 测试项目 | macOS 27.3（本方案） | Windows 11（同机） | Linux（同机） | 对比结论 |
 | :--- | ---: | ---: | ---: | :--- |
-| **Geekbench 7.1 CPU 单核** | **2,219** | 2,119 | — | 领先 Win11 **+4.7%** |
-| **Geekbench 7.1 CPU 多核** | **16,025** | 14,967 | 12,404 | 领先 Win11 **+7.1%** / Linux **+29.2%** |
-| **Geekbench 7.1 GPU Metal（纯 GPU）** | **20,999** | — | — | 约为同机 Win11 GPU 得分 **1.3×** |
-| **Geekbench 7.1 GPU Metal（NPU 协同）** | **23,849 ~ 24,591** | — | — | 开启 `NM_V2_NPU_OFFLOAD=1`（VPU-first 初始化后）较纯 GPU 最高 **+12%** |
-| **Geekbench 7.1 GPU OpenCL** | **15,984** | 15,910 | — | **100.5%**（反超同机 Win11） |
+| **Geekbench 7.1 CPU 单核** | **2,225**（较前 `2,219` 新高） | 2,119 | — | 领先 Win11 **+5.0%** |
+| **Geekbench 7.1 CPU 多核** | **16,025**（`2026-12-31` 复测 `15,893`） | 14,967 | 12,404 | 领先 Win11 **+6.2% ~ +7.1%** / Linux **+29.2%** |
+| **Geekbench 7.1 GPU Metal（纯 GPU）** | **20,999**（`2026-12-31` 复测 `20,733`） | — | — | 约为同机 Win11 GPU 得分 **1.3×** |
+| **Geekbench 7.1 GPU Metal（NPU 协同）** | **23,084 ~ 24,591** | — | — | 开启 `NM_V2_NPU_OFFLOAD=1`（`2026-12-31` 配对新版 NPU `f1e5704` 实测 `23,084`，较纯 GPU **+11.34%**） |
+| **Geekbench 7.1 GPU OpenCL** | **16,996**（较前 `15,984` **+6.3%** 新高） | 15,910 | — | **106.8%**（反超同机 Win11 **+6.8%**） |
 | **CPU 内存带宽 / GPU 显存带宽** | **115 GB/s / 97 GB/s** | 115 GB/s | — | 与原厂 Win11 持平 |
 | **90Hz 桌面毛玻璃拖窗帧率（Safari）** | **90.02 FPS** | — | — | `1% low = 87.58 FPS`，`0%` 帧超过 `16 ms` |
 
@@ -186,6 +186,7 @@
 | **`X1EVpu33Decoder.h`（`ad100bc`）** | 新增 `decAnswerLost()` 损坏丢帧计数与在途 token 归因 | `test_vpu33_limits` / `test_vpu_opp_policy` / `test_vpu_zerocopy` 全 PASS |
 | **`X1EVpu33Engine.h`（`67f1a61`）** | 回收 `DecSlot[0]` 末端至 `0x80000000u` 的 `32 MiB` 空隙（`448 → 480 MiB`） | `test_vpu_zerocopy` PASS（保留 `544 MiB` 零拷贝窗口不变） |
 | **`X1EVpu33Decoder.h`（`0fc31b6`）** | **`>1080p` 解码会话优先路由至 `DecSlot[1]`（`864 MiB`）** | **`DEC opened slot=1 sid=0x100 HEVC 3840x2160 10bit` → `PSC ready N=8 raw=10×25067520` → `ebd=1 fbd=11` 完美出帧零 OOM** |
+| **`cdsp-npu`（`f1e5704`）** | 适配 `8c9e6b8`（`0003`）：`uint1/2/3/6` 权重量化表、`GELU_SIGMOID`、`exp4` + `softmax` 缓存、4096 图上限与向量加载 | 配对部署新版 `libx1e_npu_skel.so` + `x1e-aned`：`npud online hmx=1 1401MHz`，`calls=22 err=0 p50=3.5ms`，`compile_ok=6 eval_ok=5 err=0 hostCopyBytes=0` |
 
 > 边界说明：实机复核时发现开机第 `33.8s` 会同时并发打开 2 路 `4K 10-bit HEVC`；第 1 路走 `slot=1` 正常出帧，第 2 路回退 `slot=0`（`480 MiB`）时会安全触发 `rc=-12` 退出且 `0` 崩溃。日常单路 `4K 10-bit` 硬解已 100% 稳定。
 
