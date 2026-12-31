@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/Deep%20Sleep-~1.37W%20(APSS%2099.89%25)-blueviolet.svg" alt="Deep Sleep">
 </p>
 
-本仓库为 **联想 Yoga Slim 7x Gen 9（型号 `83ED` / 高通骁龙 X Elite `X1E-78-100` / 32 GB LPDDR5X / 三星 3K 90Hz OLED）** 整理并经实机全链路验收的 **macOS 27.3（Build `26C60`，Darwin `27.3.0 ARM64`）UniXNU EFI 引导配置与系统侧配套增强工程**（基于 **`unified-20261226`（`0fc31b6`）+ Wave 5B + 深度睡眠 R4.1 + USB 10 Gbps / USB4 + `onepluspad-2pro-macos` 优化 + `Surface-X2-Hackintosh` 精选 4 补丁 + VPU33 4K 10-bit `slot=1` 路由与默认动态 OPP/零拷贝 + EC 板温调优 + `X1EControlBar` 后台零唤醒优化** 实机成果）。
+本仓库为 **联想 Yoga Slim 7x Gen 9（型号 `83ED` / 高通骁龙 X Elite `X1E-78-100` / 32 GB LPDDR5X / 三星 3K 90Hz OLED）** 整理并经实机全链路验收的 **macOS 27.3（Build `26C60`，Darwin `27.3.0 ARM64`）UniXNU EFI 引导配置与系统侧配套增强工程**（基于 **`unified-20261230`（`650d955`）+ `NativeMetal V2`（`b85210d8`，8/8 真机探针全绿）+ Wave 5B + 深度睡眠 R4.1 + USB 10 Gbps / USB4 + `onepluspad-2pro-macos` 优化 + `Surface-X2-Hackintosh` 精选 4 补丁 + VPU33 4K 10-bit `slot=1` 路由与默认动态 OPP/零拷贝 + EC 板温调优 + `X1EControlBar` 后台零唤醒优化** 实机成果）。
 
 > [!IMPORTANT]
 > **开源使用前必读（架构边界、三码脱敏与合规声明）**：
@@ -190,6 +190,21 @@
 
 > 边界说明：实机复核时发现开机第 `33.8s` 会同时并发打开 2 路 `4K 10-bit HEVC`；第 1 路走 `slot=1` 正常出帧，第 2 路回退 `slot=0`（`480 MiB`）时会安全触发 `rc=-12` 退出且 `0` 崩溃。日常单路 `4K 10-bit` 硬解已 100% 稳定。
 
+### 3.8 `NativeAdrenoMetalV2.bundle`（`8f1d883` + `650d955`）增量迁入与真机回归验收（2027-01-01 实机全绿）
+
+在保持 `NativeMetal-x185.sha256`（34/34 基线）不变的前提下，将 PR `#182`（32-slot Dekker 资源完成同步）、`#183`（A2D 非对齐行拷贝分条/VA 重叠保护与 LRZ 精确失效）与 `#239`（深度 `D32F_S8` mip 读取、短循环展开 6 项加固与 4 态版本串）完整迁入 `prepare-*.py`（`8f1d883`），修复 3 项测试桩/锚点适配（`650d955`）并排查确认 `test_pm4_submit_end_sync.cpp:1204` 断言系漏传 `-DX1E_PM4_TEST=1`；重编校验的 `arm64e` Bundle（SHA-256 `b85210d8e02c038eddac06500a8c1e0b724b4844c18af7cc376086f487996ba5`，`15M`，零 Vulkan/Turnip/LLVM 依赖，`codesign --verify --strict` 通过）已双备份后原子灰度部署并重启 `WindowServer` 生效：
+
+| 验证维度 | 测试项 | 实机结果 |
+| :--- | :--- | :--- |
+| **主机 C++/Python 回归** | `test_pm4_submit_end_sync`（`-DX1E_PM4_TEST=1`）、`test_own550_fp16.py`、`test_4ac64ecb_correctness_hardening.py`（`X1E_DISABLE_SANITIZERS=1`） | **`20/20 PASS`**、**`PASS`**、**`00/01/02/03/05/06 PASS`**（`04_pr135` 基线不含 `[SKIP]`） |
+| **资源完成同步（PR `#182`）** | `resource_completion.mm`（texture / buffer / texture view） | 均 **`0/20`** 误报完成、`0` 提前返回、`0` 仍忙 |
+| **A2D 非对齐行拷贝（PR `#183`）** | `buffer_texture_rows.mm`（200 组，含 170 组非对齐 pitch） | **`0/200` 错误**，最大 `3587×1811` 最慢 **`1.14 ms`** |
+| **LRZ 深度与 mip 采样（PR `#183` / `#239`）** | `depth_reuse.mm` / `depth_mips_shader_read.mm` | **`0 cases wrong`** / 16·64·300 × x1·x3 最高 `359,760` 采样 **`0` 误差** |
+| **短循环 / 数学 / ASTC / 能力（PR `#239`）** | `short_loops.mm` / `math_intrinsics.mm` / `astc_textures.mm` / `metal_caps_probe.m` | 8 kernel **`0/1048576`** 错误 / 全绿 / **`112/112 PASS`** / `CIContext.render=OK` |
+| **桌面 `WindowServer` 切换** | `sudo launchctl kickstart -k system/com.apple.WindowServer` | 新 PID `3529`，`lsof` 确认映射新 inode **`8735056`**（`15777888` 字节） |
+
+> 核心收益：大幅避免非对齐大图上传阻塞 `WindowServer`、消除小命令缓冲资源追踪堆分配、加固短循环展开成本与 4 态缓存隔离，并确保深度/LRZ 与并发资源复用零误报。
+
 ---
 
 ## 四、 仓库结构与核心引导配置说明
@@ -297,7 +312,7 @@ sudo PAYLOAD_DIR=/path/to/Snapdragon-Hackintosh/build/xnu-x1e/26C60/efi bash too
 | 组件 / 方向 | 出处仓库 | 说明与许可证 |
 | :--- | :--- | :--- |
 | **Yoga Slim 7x 原生 macOS 主线** | [`sqlsec/Snapdragon-Hackintosh`](https://github.com/sqlsec/Snapdragon-Hackintosh) | Yoga Slim 7x 83ED 引导链、XNU 补丁与全套原生 kext 上游主仓（MIT + NOTICE） |
-| **本机统一内核源码仓（Wave 1–5B + 深度睡眠 + USB 10G/USB4 + `onepluspad` / `Surface-X2` 优化 + `2026-12-31` 稳定性与日志修复）** | [`iicto/Snapdragon-Hackintosh`](https://github.com/iicto/Snapdragon-Hackintosh/tree/unified-20261230)（`unified-20261230` @ `411b636`，基于 `unified-20261226` @ `0fc31b6`） | 权威编译源码仓（含 `0079–0082` `EndpointSecurity`/`mediaanalysisd`/L1 缓存优化、`4K 10-bit` `slot=1` 路由、GPU Slumber 滞回、MEMLAT 自动调档、上游 Metal PR `#227–#229`/`#239–#240`、启动 panic 热修复 `4161c8d` 及 `com.x1e.*` 内容哈希 `LC_UUID` 重算 `850f92c`/`411b636`） |
+| **本机统一内核源码仓（Wave 1–5B + 深度睡眠 + USB 10G/USB4 + `onepluspad` / `Surface-X2` 优化 + `2026-12-31` 稳定性与日志修复 + `2027-01-01` Metal Bundle 增量）** | [`iicto/Snapdragon-Hackintosh`](https://github.com/iicto/Snapdragon-Hackintosh/tree/unified-20261230)（`unified-20261230` @ `650d955`，基于 `unified-20261226` @ `0fc31b6`） | 权威编译源码仓（含 `0079–0082` `EndpointSecurity`/`mediaanalysisd`/L1 缓存优化、`4K 10-bit` `slot=1` 路由、GPU Slumber 滞回、MEMLAT 自动调档、上游 Metal PR `#227–#229`/`#239–#240`、启动 panic 热修复 `4161c8d`、`com.x1e.*` 内容哈希 `LC_UUID` 重算 `850f92c`/`411b636` 及 `8f1d883`/`650d955` Metal Bundle 增量与测试适配） |
 | **TurnipMetal v2 用户态驱动与编译器（Adreno X1-85）** | [`yzddmr6/TurnipMetal`](https://github.com/yzddmr6/TurnipMetal) → [`iicto/TurnipMetal-X1E`](https://github.com/iicto/TurnipMetal-X1E) | Metal 3 & 4 完整驱动、AIR→NIR→A7XX 机器码编译器与 Mesa 补丁（BSD-2-Clause-Patent / MIT），X1-85 真机 358/358 全绿 |
 | **骁龙 8 Elite 跨平台优化上游（Wave 5B 核心来源）** | [`mccding/Snapdragon8Elite-Hackintosh`](https://github.com/mccding/Snapdragon8Elite-Hackintosh) | Wave 5B 三大专项（GPU 合成器优先限流、PR #29 关机防卡死、PR #32 蓝牙 SCO HCI 路由）的上游原创与验证仓库 |
 | **UEFI 引导与图形/Wi-Fi 框架** | [`UniXNU/UniXNU`](https://github.com/UniXNU/UniXNU) (`60f7305`)、[`UniXNU/DarwinBoot`](https://github.com/UniXNU/DarwinBoot) (`5243c68`)、[`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal) (`f884d7e`)、[`UniXNU/Ath12kWifi`](https://github.com/UniXNU/Ath12kWifi) (`61c3fac`) | ARM64 引导器、NativeMetal V2 图形后端（MIT / BSD-2-Clause-Patent）与 Wi-Fi 驱动框架（GPL-2.0） |
@@ -321,6 +336,7 @@ sudo PAYLOAD_DIR=/path/to/Snapdragon-Hackintosh/build/xnu-x1e/26C60/efi bash too
 | **上游 Metal PR 语义合入（`#227` / `#228` / `#229` / `#239` / `#240`）** | [`sqlsec/Snapdragon-Hackintosh`](https://github.com/sqlsec/Snapdragon-Hackintosh/pulls)（`unified-20261230`：`5f16a4a`、`88b88f4`、`6f0fa01`、`93c0010`、`ef4b74a`） | `#239` 深度 swizzle/acosh/short-loops/ASTC/mip 边界安全；`#240` O(1) IOSurface 索引、BO_IMPORT OOM 回收与 `#222`/`#203` 修复；`#227` PM4 Mode 9 尾同步、FB-fetch 屏障与去 VFS 轮询（叠加本地 A6 `CP_WAIT_FOR_ME`）；`#228` 沙盒 MetalPack Tier D、RO air-v3 回退与 RAM 着色器 LRU；`#229` 动态 UBWC 4.0 扫描输出与 `&BGA`（移除废弃 `patch-scanout-ubwc.py`） |
 | **`rwlock_count=1` 启动 panic 热修复（原创）** | [`iicto/Snapdragon-Hackintosh@4161c8d`](https://github.com/iicto/Snapdragon-Hackintosh/commit/4161c8d) | 修复合并 `#238` 后 `X1EAdrenoService.cpp` `clientMemoryForType()` 残留重复第 2 次 `IORWLockRead(fGate)` 导致的启动 panic；实机一次开机，0 新增 `.ips` 崩溃 |
 | **按内容重算 `com.x1e.*` `LC_UUID` 修复 `os_log` 解码失配（原创）** | [`iicto/Snapdragon-Hackintosh@850f92c`](https://github.com/iicto/Snapdragon-Hackintosh/commit/850f92c) + [`411b636`](https://github.com/iicto/Snapdragon-Hackintosh/commit/411b636) | 新增 [`tools/kc_rehash_x1e_uuids.py`](tools/kc_rehash_x1e_uuids.py)（含单测 [`tools/test_kc_rehash_x1e_uuids.py`](tools/test_kc_rehash_x1e_uuids.py)）并接入 `build-kc-x1e.sh`，消除 macOS `logd` 复用 `/var/db/uuidtext/` 旧缓存的问题；实机复核 `<compose failure [UUID]>` `427 → 0`、`decode: mismatch` `839 → 0`，现役 `kc-x1e.macho` SHA-256 `3ec67acbd5e0cc82d45ff4b7323ce310958747b056fb40fc399440667015d3e4`（完整 9 笔补丁见 [`patches/unified-20261230/`](patches/unified-20261230/README.md)） |
+| **`NativeAdrenoMetalV2.bundle` 增量迁入、测试适配与真机上线（`2027-01-01`）** | [`iicto/Snapdragon-Hackintosh@8f1d883`](https://github.com/iicto/Snapdragon-Hackintosh/commit/8f1d883) + [`650d955`](https://github.com/iicto/Snapdragon-Hackintosh/commit/650d955) | 保持 `NativeMetal-x185.sha256`（34/34 基线）不变，将 PR `#182`/`#183`/`#239` 迁入 `prepare-*.py` 并修复测试桩/锚点；重编校验 SHA-256 `b85210d8...` 并灰度切换 `WindowServer`（PID `3529`，inode `8735056`），8/8 真机探针全 PASS |
 | **NativeMetal V2 & Mesa `ir3`（Wave 3A–5A）** | [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal)（`80620fe`、`42dc219`、`f110aaa`、`b70652b`、`2c77683`、`5a3b1bf`、`98df874`、`6001811`）+ [`Mesa`](https://gitlab.freedesktop.org/mesa/mesa) `85fda3b` | 无锁 Rust 后端、Volatile BO 回收、WG256 计算着色器重编、RenderBox `_RB4` 双向写回、D32S8 S8 平面视图重靶向与 `ir3` 稀疏 liveness 调度 |
 
 ### 6.3 实机配套开源 APP 与系统扩展出处
